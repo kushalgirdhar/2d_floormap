@@ -1,8 +1,11 @@
-"""Room relationship rules separating physical access from adjacency & ventilation."""
+"""Config-driven room relationship rules separating physical access from adjacency & ventilation."""
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from floorplan_gen.schema import (
+    WALKABLE_RELATIONSHIPS,
     PlotSpec,
     RelationshipRule,
     RelationshipType,
@@ -10,17 +13,36 @@ from floorplan_gen.schema import (
     RoomType,
 )
 
+if TYPE_CHECKING:
+    from floorplan_gen.rules.catalog import RoomCatalog
 
-def _find_by_types(rooms: list[RoomRequirement], types: tuple[RoomType, ...]) -> list[RoomRequirement]:
-    return [r for r in rooms if r.type in types]
+
+def _find_ordered(rooms: list[RoomRequirement], types: list[RoomType]) -> list[RoomRequirement]:
+    out: list[RoomRequirement] = []
+    for rt in types:
+        out.extend(r for r in rooms if r.type == rt)
+    return out
 
 
-def infer_default_relationships(spec: PlotSpec) -> list[RelationshipRule]:
-    """Generate default architectural relationship rules when not explicitly specified.
+def infer_default_relationships(
+    spec: PlotSpec,
+    catalog: "RoomCatalog | None" = None,
+) -> list[RelationshipRule]:
+    """Generate config-driven default architectural relationships.
 
-    Explicit relationships on PlotSpec always take precedence and are preserved.
+    Explicit relationships on PlotSpec always take precedence and are never overridden.
     """
+    from floorplan_gen.rules.catalog import RoomCatalog
+
+    active_catalog = catalog or RoomCatalog.from_file()
+    tmpl = active_catalog.relationship_templates
+
     explicit_pairs = {tuple(sorted((r.source, r.target))) for r in spec.relationships}
+    walkable_pairs = {
+        tuple(sorted((r.source, r.target)))
+        for r in spec.relationships
+        if r.relationship in WALKABLE_RELATIONSHIPS
+    }
     existing_pairs = {
         (tuple(sorted((r.source, r.target))), r.relationship) for r in spec.relationships
     }
@@ -32,110 +54,118 @@ def infer_default_relationships(spec: PlotSpec) -> list[RelationshipRule]:
         pair = tuple(sorted((src, dst)))
         if pair in explicit_pairs:
             return
+        # Never stack two walkable openings (e.g. both OPEN_ARCH and DOOR) on the same room pair
+        if rel in WALKABLE_RELATIONSHIPS and pair in walkable_pairs:
+            return
         key = (pair, rel)
         if key not in existing_pairs:
             existing_pairs.add(key)
+            if rel in WALKABLE_RELATIONSHIPS:
+                walkable_pairs.add(pair)
             rules.append(
                 RelationshipRule(source=src, target=dst, relationship=rel, mandatory=mandatory)
             )
 
     rooms = spec.rooms
-    hubs = _find_by_types(rooms, (RoomType.LOBBY, RoomType.LIVING_ROOM, RoomType.CORRIDOR))
-    dinings = _find_by_types(rooms, (RoomType.DINING_ROOM,))
-    porches = _find_by_types(rooms, (RoomType.PORCH, RoomType.VERANDAH))
-    drawings = _find_by_types(rooms, (RoomType.DRAWING_ROOM,))
-    ots_rooms = _find_by_types(rooms, (RoomType.OTS,))
-    bedrooms = _find_by_types(rooms, (RoomType.BEDROOM,))
-    kitchens = _find_by_types(rooms, (RoomType.KITCHEN,))
-    toilets = _find_by_types(rooms, (RoomType.TOILET, RoomType.BATHROOM))
-    stores = _find_by_types(rooms, (RoomType.STORE,))
-    pujas = _find_by_types(rooms, (RoomType.PUJA,))
-    wardrobes = _find_by_types(rooms, (RoomType.WARDROBE,))
-    stairs = _find_by_types(rooms, (RoomType.STAIRCASE,))
-    utilities = _find_by_types(rooms, (RoomType.UTILITY, RoomType.BALCONY))
+    if not rooms:
+        return rules
 
-    primary_hub = hubs[0] if hubs else (dinings[0] if dinings else (drawings[0] if drawings else None))
+    by_id = {r.id: r for r in rooms}
+    entrances = _find_ordered(rooms, tmpl.entrance_types)
+    receptions = _find_ordered(rooms, tmpl.reception_types)
+    hubs = _find_ordered(rooms, tmpl.hub_types)
 
-    # Entrance flow: Porch/Verandah -> Drawing Room / Primary Hub
-    if porches:
-        entrance = porches[0]
-        if drawings:
-            _add(entrance.id, drawings[0].id, RelationshipType.DOOR_CONNECTION, mandatory=True)
-            if primary_hub and primary_hub.id != drawings[0].id:
-                _add(drawings[0].id, primary_hub.id, RelationshipType.OPEN_ARCH_CONNECTION, mandatory=False)
-                _add(entrance.id, primary_hub.id, RelationshipType.DOOR_CONNECTION, mandatory=False)
-        elif primary_hub:
-            _add(entrance.id, primary_hub.id, RelationshipType.DOOR_CONNECTION, mandatory=True)
+    primary_labels = {lbl.upper() for lbl in tmpl.primary_hub_labels}
+    preferred_hub = next(
+        (
+            h
+            for h in hubs
+            if (h.label or "").upper() in primary_labels or h.id.lower().startswith("hall")
+        ),
+        None,
+    )
+    primary_entrance = entrances[0] if entrances else None
+    primary_reception = receptions[0] if receptions else None
+    primary_hub = preferred_hub or (hubs[0] if hubs else None)
+    spine_anchor = primary_hub or primary_reception or primary_entrance or rooms[0]
 
-        for extra_porch in porches[1:]:
-            _add(entrance.id, extra_porch.id, RelationshipType.OPEN_ARCH_CONNECTION, mandatory=False)
+    # 1. Main circulation spine: Entrance -> Reception -> Primary Hub (Hall)
+    if primary_entrance and primary_reception:
+        _add(primary_entrance.id, primary_reception.id, RelationshipType.DOOR_CONNECTION, mandatory=True)
+    if primary_reception and primary_hub:
+        _add(primary_reception.id, primary_hub.id, RelationshipType.OPEN_ARCH_CONNECTION, mandatory=True)
+    elif primary_entrance and primary_hub:
+        _add(primary_entrance.id, primary_hub.id, RelationshipType.DOOR_CONNECTION, mandatory=True)
 
-    # Bedrooms connect to hub/corridor
-    for bed in bedrooms:
-        target = next((r for r in rooms if r.id == bed.attached_to), None) or primary_hub
-        if target:
-            _add(target.id, bed.id, RelationshipType.DOOR_CONNECTION, mandatory=True)
-
-    # Kitchen connects to dining or hub
-    for kitchen in kitchens:
-        target = dinings[0] if dinings else primary_hub
-        if target:
-            rel_type = (
-                RelationshipType.OPEN_ARCH_CONNECTION
-                if target.type == RoomType.DINING_ROOM
-                else RelationshipType.DOOR_CONNECTION
-            )
-            _add(target.id, kitchen.id, rel_type, mandatory=True)
-
-    # Dining connects to hub
-    for dining in dinings:
-        if hubs:
-            _add(hubs[0].id, dining.id, RelationshipType.OPEN_ARCH_CONNECTION, mandatory=True)
-
-    # Toilets / Bathrooms: either attached to bedroom or accessible from hub
-    for idx, toilet in enumerate(toilets):
-        attached = next((r for r in rooms if r.id == toilet.attached_to), None)
-        if attached:
-            _add(attached.id, toilet.id, RelationshipType.DOOR_CONNECTION, mandatory=True)
-        elif primary_hub:
-            _add(primary_hub.id, toilet.id, RelationshipType.DOOR_CONNECTION, mandatory=True)
-        if ots_rooms and idx == 0:
-            _add(toilet.id, ots_rooms[0].id, RelationshipType.VENTILATION_CONNECTION, mandatory=False)
-
-    # Wardrobes attach to bedroom or bath
-    for w in wardrobes:
-        target = next((r for r in rooms if r.id == w.attached_to), None) or (bedrooms[0] if bedrooms else primary_hub)
-        if target:
-            _add(target.id, w.id, RelationshipType.DOOR_CONNECTION, mandatory=True)
-
-    # Store attaches to kitchen, lobby, or explicitly attached_to
-    for s in stores:
-        target = (
-            next((r for r in rooms if r.id == s.attached_to), None)
-            or (kitchens[0] if kitchens else primary_hub)
+    # 2. Secondary entrances, receptions, and hubs stay connected to the primary hub/spine
+    connected_spine: set[str] = {
+        rid
+        for rid in (
+            primary_entrance.id if primary_entrance else None,
+            primary_reception.id if primary_reception else None,
+            primary_hub.id if primary_hub else None,
         )
-        if target:
-            _add(target.id, s.id, RelationshipType.DOOR_CONNECTION, mandatory=True)
+        if rid
+    }
+    if primary_entrance:
+        for extra_ent in entrances[1:]:
+            anchor = primary_hub if (primary_hub and extra_ent.type == RoomType.PORCH) else primary_entrance
+            _add(anchor.id, extra_ent.id, RelationshipType.OPEN_ARCH_CONNECTION, mandatory=True)
+            connected_spine.add(extra_ent.id)
 
-    # Puja attaches to dining or hub
-    for p in pujas:
-        target = (
-            next((r for r in rooms if r.id == p.attached_to), None)
-            or (dinings[0] if dinings else primary_hub)
-        )
-        if target:
-            _add(target.id, p.id, RelationshipType.DOOR_CONNECTION, mandatory=True)
+    for extra_rec in receptions[1:]:
+        anchor = primary_hub or primary_reception
+        if anchor:
+            _add(anchor.id, extra_rec.id, RelationshipType.OPEN_ARCH_CONNECTION, mandatory=True)
+            connected_spine.add(extra_rec.id)
 
-    # Staircase connects to hub or porch
-    for st in stairs:
-        target = primary_hub or (porches[0] if porches else None)
-        if target:
-            _add(target.id, st.id, RelationshipType.OPEN_ARCH_CONNECTION, mandatory=True)
+    if primary_hub:
+        for extra_hub in hubs:
+            if extra_hub.id != primary_hub.id:
+                _add(primary_hub.id, extra_hub.id, RelationshipType.OPEN_ARCH_CONNECTION, mandatory=True)
+                connected_spine.add(extra_hub.id)
 
-    # Utility / Balcony connects to hub or kitchen
-    for util in utilities:
-        target = primary_hub or (kitchens[0] if kitchens else (bedrooms[0] if bedrooms else None))
-        if target:
-            _add(target.id, util.id, RelationshipType.DOOR_CONNECTION, mandatory=True)
+    # Prefer primary_hub (e.g. Hall) ahead of secondary hubs when resolving parent_priority
+    ordered_candidates = (
+        [primary_hub] + [r for r in rooms if r.id != primary_hub.id]
+        if primary_hub is not None
+        else rooms
+    )
+
+    # 3. Config-driven attachment rules for functional/leaf spaces
+    for req in rooms:
+        if req.id in connected_spine:
+            continue
+
+        cfg = active_catalog.get(req.type)
+        att_rule = tmpl.attachments.get(req.type)
+
+        parent: RoomRequirement | None = None
+        if req.attached_to and req.attached_to in by_id and req.attached_to != req.id:
+            parent = by_id[req.attached_to]
+        elif att_rule:
+            for ptype in att_rule.parent_priority:
+                cand = next((r for r in ordered_candidates if r.type == ptype and r.id != req.id), None)
+                if cand:
+                    parent = cand
+                    break
+
+        if parent is None and cfg.requires_access and req.id != spine_anchor.id:
+            parent = spine_anchor
+
+        if parent is not None:
+            rel_type = att_rule.relationship if att_rule else RelationshipType.DOOR_CONNECTION
+            is_mand = att_rule.mandatory if att_rule else True
+            # Dining-to-kitchen uses OPEN_ARCH_CONNECTION naturally when attached to dining
+            if req.type == RoomType.KITCHEN and parent.type == RoomType.DINING_ROOM:
+                rel_type = RelationshipType.OPEN_ARCH_CONNECTION
+            _add(parent.id, req.id, rel_type, mandatory=is_mand)
+
+    # 4. Configured optional ventilation pairs (e.g. Toilet/Bath <-> O.T.S.)
+    for src_type, dst_type in tmpl.ventilation_pairs:
+        src_rooms = [r for r in rooms if r.type == src_type]
+        dst_rooms = [r for r in rooms if r.type == dst_type]
+        if src_rooms and dst_rooms:
+            _add(src_rooms[0].id, dst_rooms[0].id, RelationshipType.VENTILATION_CONNECTION, mandatory=False)
 
     return rules

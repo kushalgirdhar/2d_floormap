@@ -8,8 +8,9 @@ from __future__ import annotations
 
 from floorplan_gen.rules.catalog import RoomCatalog
 from floorplan_gen.rules.relationships import infer_default_relationships
-from floorplan_gen.rules.zoning import ZoneConfig, evaluate_zone_bounds
+from floorplan_gen.rules.zoning import evaluate_zone_bounds
 from floorplan_gen.schema import (
+    PlotSide,
     PlotSpec,
     RelationshipRule,
     RelationshipType,
@@ -20,8 +21,9 @@ from floorplan_gen.schema import (
     SolvedRoom,
     ValidationReport,
     ZoneName,
+    ZonesConfig,
 )
-from floorplan_gen.units import format_imperial
+from floorplan_gen.units import format_imperial, units_to_sqft
 
 
 class ArchitecturalRulesEngine:
@@ -30,10 +32,10 @@ class ArchitecturalRulesEngine:
     def __init__(
         self,
         catalog: RoomCatalog | None = None,
-        zone_config: ZoneConfig | None = None,
+        zone_config: ZonesConfig | None = None,
     ) -> None:
         self.catalog = catalog or RoomCatalog.from_file()
-        self.zone_config = zone_config or ZoneConfig()
+        self.zone_config = zone_config or self.catalog.zones
 
     def effective_room_bounds(self, req: RoomRequirement) -> tuple[int, int, RoomRuleConfig]:
         """Return (min_width, min_length, rule_config) for a RoomRequirement."""
@@ -44,7 +46,7 @@ class ArchitecturalRulesEngine:
 
     def resolved_relationships(self, spec: PlotSpec) -> list[RelationshipRule]:
         """Return explicit + inferred architectural relationship rules."""
-        return infer_default_relationships(spec)
+        return infer_default_relationships(spec, catalog=self.catalog)
 
     def effective_zones(self, req: RoomRequirement) -> tuple[list[ZoneName], list[ZoneName]]:
         """Return (mandatory_zones, preferred_zones) combining room overrides & catalog."""
@@ -58,37 +60,48 @@ class ArchitecturalRulesEngine:
         report = ValidationReport()
 
         if not spec.rooms:
-            report.add_error("EMPTY_ROOMS", "PlotSpec must define at least one room.")
+            report.add_error(
+                "EMPTY_ROOMS",
+                "Please enter at least one room (for example: '2 bedrooms, kitchen, lobby, toilet, porch').",
+            )
             return report
 
-        # Required building components check: must have at least one habitable/circulation entry
+        if not spec.open_sides:
+            report.add_error(
+                "NO_OPEN_SIDES",
+                "At least one exterior plot side must be open to air/road (for example: check 'Front' for a road-facing row house).",
+            )
+
         types_present = {r.type for r in spec.rooms}
         if not (types_present & {RoomType.LOBBY, RoomType.LIVING_ROOM, RoomType.CORRIDOR, RoomType.DRAWING_ROOM, RoomType.PORCH}):
             report.add_warning(
                 "NO_CIRCULATION_HUB",
-                "Plan has no Lobby, Living Room, Corridor, Drawing Room, or Porch entry hub.",
+                "No central Lobby, Hall, or Porch was included, so rooms connect directly through one another "
+                "(for example: adding 'lobby' gives bedrooms and kitchen a shared hallway).",
             )
 
         total_min_area = 0
         for req in spec.rooms:
-            min_w, min_l, cfg = self.effective_room_bounds(req)
+            min_w, min_l, _ = self.effective_room_bounds(req)
             if req.target_width is not None and req.target_length is not None:
-                # Allow 90-degree orientation flexibility when checking min_width/min_length
                 fits_direct = req.target_width >= min_w and req.target_length >= min_l
                 fits_rotated = req.target_width >= min_l and req.target_length >= min_w
                 if not (fits_direct or fits_rotated):
                     report.add_error(
                         "BELOW_MIN_DIMENSIONS",
-                        f"Room {req.id!r} ({format_imperial(req.target_width)} x "
-                        f"{format_imperial(req.target_length)}) is smaller than configured "
-                        f"minimum ({format_imperial(min_w)} x {format_imperial(min_l)}).",
+                        f"Room '{req.id}' size ({format_imperial(req.target_width)} × "
+                        f"{format_imperial(req.target_length)}) is too small to be usable — minimum is "
+                        f"{format_imperial(min_w)} × {format_imperial(min_l)} "
+                        f"(for example: set '{req.id}' to at least {format_imperial(min_w)} × {format_imperial(min_l)}).",
                         [req.id],
                     )
                 if req.target_width > spec.width or req.target_length > spec.length:
                     report.add_error(
                         "EXCEEDS_PLOT_DIM",
-                        f"Room {req.id!r} target size exceeds plot dimensions "
-                        f"{format_imperial(spec.width)} x {format_imperial(spec.length)}.",
+                        f"Room '{req.id}' size ({format_imperial(req.target_width)} × "
+                        f"{format_imperial(req.target_length)}) is larger than the entire "
+                        f"{format_imperial(spec.width, compact=True)} × {format_imperial(spec.length, compact=True)} plot "
+                        "(for example: shrink that room or use a wider/deeper plot).",
                         [req.id],
                     )
                 total_min_area += req.target_width * req.target_length
@@ -99,17 +112,18 @@ class ArchitecturalRulesEngine:
         if total_min_area > plot_area:
             report.add_error(
                 "AREA_EXCEEDS_PLOT",
-                f"Sum of required room areas ({total_min_area} sq half-in) exceeds "
-                f"plot area ({plot_area} sq half-in).",
+                f"Combined room areas ({round(units_to_sqft(total_min_area, 1), 1)} sq.ft) cannot fit inside the "
+                f"{round(units_to_sqft(plot_area, 1), 1)} sq.ft plot because walls also take space "
+                "(for example: remove one room or increase plot size).",
             )
 
-        # Verify all referenced relationship IDs exist
         room_ids = {r.id for r in spec.rooms}
         for rel in spec.relationships:
             if rel.source not in room_ids or rel.target not in room_ids:
                 report.add_error(
                     "UNKNOWN_REL_ROOM",
-                    f"Relationship references unknown room ID: {rel.source!r} -> {rel.target!r}.",
+                    f"Connection '{rel.source} → {rel.target}' refers to a room not in the room list "
+                    "(for example: verify spelling like 'bedroom_1').",
                 )
 
         return report
@@ -123,30 +137,39 @@ class ArchitecturalRulesEngine:
         report = ValidationReport()
         room_map: dict[str, SolvedRoom] = {r.id: r for r in layout.rooms}
         req_map: dict[str, RoomRequirement] = {r.id: r for r in spec.rooms}
+        solver_cfg = self.catalog.solver_config
 
         # 1. Missing required rooms
         for req in spec.rooms:
             if req.id not in room_map:
-                report.add_error("MISSING_ROOM", f"Required room {req.id!r} missing from layout.", [req.id])
+                report.add_error(
+                    "MISSING_ROOM",
+                    f"Requested room '{req.id}' is missing from the solved layout.",
+                    [req.id],
+                )
 
         # 2. Plot boundaries & minimum/requested dimensions
         for room in layout.rooms:
             if room.x < 0 or room.y < 0 or room.x2 > layout.plot_width or room.y2 > layout.plot_length:
                 report.add_error(
                     "OUT_OF_PLOT_BOUNDS",
-                    f"Room {room.id!r} extends outside plot boundaries.",
+                    f"Room '{room.id}' extends outside the {format_imperial(layout.plot_width, compact=True)} × "
+                    f"{format_imperial(layout.plot_length, compact=True)} plot boundary "
+                    "(for example: reduce its width/length or enable flex).",
                     [room.id],
                 )
             req = req_map.get(room.id)
             if req:
-                min_w, min_l, cfg = self.effective_room_bounds(req)
+                min_w, min_l, _ = self.effective_room_bounds(req)
                 fits_direct = room.width >= min_w and room.length >= min_l
                 fits_rotated = room.width >= min_l and room.length >= min_w
                 if not (fits_direct or fits_rotated):
                     report.add_error(
                         "SOLVED_BELOW_MIN",
-                        f"Room {room.id!r} solved to {format_imperial(room.width)} x "
-                        f"{format_imperial(room.length)}, below minimum.",
+                        f"Room '{room.id}' solved to {format_imperial(room.width)} × "
+                        f"{format_imperial(room.length)}, which is smaller than its minimum usable size "
+                        f"{format_imperial(min_w)} × {format_imperial(min_l)} "
+                        "(for example: remove a room or try a larger plot).",
                         [room.id],
                     )
                 if not req.allow_dimension_flex:
@@ -157,46 +180,51 @@ class ArchitecturalRulesEngine:
                         if (room.width, room.length) not in allowed_pairs:
                             report.add_error(
                                 "DIMENSION_MODIFIED",
-                                f"Room {room.id!r} dimensions ({room.width}x{room.length}) != "
-                                f"requested ({req.target_width}x{req.target_length}).",
+                                f"Room '{room.id}' changed from requested {format_imperial(req.target_width)} × "
+                                f"{format_imperial(req.target_length)} to {format_imperial(room.width)} × "
+                                f"{format_imperial(room.length)} without flex enabled (for example: pass --flex to allow fitting).",
                                 [room.id],
                             )
                     else:
                         if req.target_width is not None and room.width != req.target_width:
                             report.add_error(
                                 "DIMENSION_MODIFIED",
-                                f"Room {room.id!r} width {room.width} != requested {req.target_width}.",
+                                f"Room '{room.id}' width changed from requested {format_imperial(req.target_width)} "
+                                f"to {format_imperial(room.width)} without flex enabled.",
                                 [room.id],
                             )
                         if req.target_length is not None and room.length != req.target_length:
                             report.add_error(
                                 "DIMENSION_MODIFIED",
-                                f"Room {room.id!r} length {room.length} != requested {req.target_length}.",
+                                f"Room '{room.id}' length changed from requested {format_imperial(req.target_length)} "
+                                f"to {format_imperial(room.length)} without flex enabled.",
                                 [room.id],
                             )
 
-                # Zone validation (mandatory vs preferred)
                 mandatory_zones, preferred_zones = self.effective_zones(req)
                 cy = (room.y + room.y2) // 2
                 for z in mandatory_zones:
-                    z_min, z_max = evaluate_zone_bounds(z, layout.plot_length, self.zone_config, layout.orientation)
+                    z_min, z_max = evaluate_zone_bounds(z, layout.plot_length, self.zone_config)
                     if not (z_min <= cy <= z_max):
                         report.add_error(
                             "MANDATORY_ZONE_VIOLATION",
-                            f"Room {room.id!r} center Y={cy} violates mandatory zone {z.value}.",
+                            f"Room '{room.id}' could not stay in the required {z.value} part of the plot "
+                            "(for example: a porch must stay at the front entrance).",
                             [room.id],
                         )
                 if preferred_zones:
                     in_any_pref = any(
-                        evaluate_zone_bounds(z, layout.plot_length, self.zone_config, layout.orientation)[0]
+                        evaluate_zone_bounds(z, layout.plot_length, self.zone_config)[0]
                         <= cy
-                        <= evaluate_zone_bounds(z, layout.plot_length, self.zone_config, layout.orientation)[1]
+                        <= evaluate_zone_bounds(z, layout.plot_length, self.zone_config)[1]
                         for z in preferred_zones
                     )
                     if not in_any_pref:
+                        pref_str = "/".join(z.value for z in preferred_zones)
                         report.add_warning(
                             "PREFERRED_ZONE_MISS",
-                            f"Room {room.id!r} sits outside preferred zones {[z.value for z in preferred_zones]}.",
+                            f"Room '{room.id}' was shifted outside its typical {pref_str} zone so all doors and rooms could fit "
+                            "(for example: moving a store or toilet toward the side/front to avoid blocking hallway doors).",
                             [room.id],
                         )
 
@@ -209,12 +237,13 @@ class ArchitecturalRulesEngine:
                 if a.x < b.x2 and a.x2 > b.x and a.y < b.y2 and a.y2 > b.y:
                     report.add_error(
                         "ROOM_OVERLAP",
-                        f"Rooms {a.id!r} and {b.id!r} overlap.",
+                        f"Rooms '{a.id}' and '{b.id}' overlap each other instead of sitting side-by-side with a wall.",
                         [a.id, b.id],
                     )
 
         # 4. Relationship physical contact check
         min_door_overlap = self.catalog.service_door_width
+        min_adj_overlap = solver_cfg.min_adjacency_overlap_units
         for rel in layout.relationships:
             if rel.source not in room_map or rel.target not in room_map:
                 continue
@@ -224,40 +253,67 @@ class ArchitecturalRulesEngine:
             req_span = (
                 rel.min_opening_width
                 if rel.min_opening_width is not None
-                else (min_door_overlap if rel.relationship in {RelationshipType.DOOR_CONNECTION, RelationshipType.OPEN_ARCH_CONNECTION} else 24)
+                else (
+                    min_door_overlap
+                    if rel.relationship in {RelationshipType.DOOR_CONNECTION, RelationshipType.OPEN_ARCH_CONNECTION}
+                    else min_adj_overlap
+                )
             )
             if shared_len < req_span:
-                msg = (
-                    f"Relationship {rel.relationship.value} ({ra.id} <-> {rb.id}) "
-                    f"has insufficient shared span ({shared_len} < {req_span})."
-                )
+                if rel.relationship == RelationshipType.VENTILATION_CONNECTION:
+                    msg = (
+                        f"'{ra.id}' could not share a {format_imperial(req_span)}+ vent wall with '{rb.id}' "
+                        f"(shared wall: {format_imperial(shared_len)}), so '{ra.id}' ventilates elsewhere instead "
+                        "(for example: move toilet near an open exterior side or enlarge the O.T.S.)."
+                    )
+                elif rel.relationship in {RelationshipType.DOOR_CONNECTION, RelationshipType.OPEN_ARCH_CONNECTION}:
+                    msg = (
+                        f"Walkway between '{ra.id}' and '{rb.id}' needs at least {format_imperial(req_span)} of shared wall "
+                        f"to fit a door/arch, but only {format_imperial(shared_len)} overlaps "
+                        "(for example: give those rooms more shared wall length)."
+                    )
+                else:
+                    msg = (
+                        f"'{ra.id}' and '{rb.id}' prefer at least {format_imperial(req_span)} of shared adjacency "
+                        f"(currently {format_imperial(shared_len)})."
+                    )
                 if rel.mandatory:
                     report.add_error("RELATIONSHIP_UNSATISFIED", msg, [ra.id, rb.id])
                 else:
                     report.add_warning("PREFERRED_REL_UNSATISFIED", msg, [ra.id, rb.id])
 
-        # 5. Ventilation & natural light check (exterior boundary or adjacent to O.T.S./open provider)
+        # 5. Ventilation & natural light check strictly on open_sides or O.T.S./open provider
+        min_vent_span = solver_cfg.min_ventilation_overlap_units
         vent_providers = [
             r for r in layout.rooms if self.catalog.get(r.type).provides_ventilation
         ]
+        open_str = ", ".join(s.value.title() for s in layout.open_sides) or "none"
         for room in layout.rooms:
             cfg = self.catalog.get(room.type)
             if not (cfg.requires_natural_light or cfg.requires_ventilation):
                 continue
-            touches_ext = _touches_exterior(
-                room, layout.plot_width, layout.plot_length, layout.external_wall_thickness
+            touches_open_ext = _touches_open_exterior(
+                room,
+                layout.plot_width,
+                layout.plot_length,
+                layout.external_wall_thickness,
+                layout.open_sides,
             )
             touches_open_space = any(
-                _shared_wall_span(room, vp, layout.internal_wall_thickness) >= 24
+                _shared_wall_span(room, vp, layout.internal_wall_thickness) >= min_vent_span
                 for vp in vent_providers
                 if vp.id != room.id
             )
-            if not (touches_ext or touches_open_space):
-                report.add_error(
-                    "VENTILATION_MISSING",
-                    f"Room {room.id!r} requires light/ventilation but touches neither exterior nor an open/O.T.S. space.",
-                    [room.id],
+            if not (touches_open_ext or touches_open_space):
+                msg = (
+                    f"'{room.id}' has no window/exterior vent because only [{open_str}] is open and '{room.id}' "
+                    "is surrounded by interior rooms or closed neighbor walls "
+                    "(for example: check Rear/Left/Right if open on your plot, or keep fewer rooms along the Front/O.T.S.)."
                 )
+                if self.catalog.openings.enforce_window_constraints:
+                    report.add_error("VENTILATION_MISSING", msg, [room.id])
+                else:
+                    report.add_warning("VENTILATION_MISSING", msg, [room.id])
 
         return report
 
@@ -265,12 +321,10 @@ class ArchitecturalRulesEngine:
 def _shared_wall_span(a: SolvedRoom, b: SolvedRoom, wall_t: int) -> int:
     """Return shared parallel overlap length if rooms share a wall (gap 0 or wall_t)."""
     allowed_gaps = {0, wall_t}
-    # Vertical shared wall (a left of b or b left of a)
     if abs(b.x - a.x2) in allowed_gaps or abs(a.x - b.x2) in allowed_gaps:
         overlap_y = min(a.y2, b.y2) - max(a.y, b.y)
         if overlap_y > 0:
             return overlap_y
-    # Horizontal shared wall (a above b or b above a)
     if abs(b.y - a.y2) in allowed_gaps or abs(a.y - b.y2) in allowed_gaps:
         overlap_x = min(a.x2, b.x2) - max(a.x, b.x)
         if overlap_x > 0:
@@ -278,12 +332,19 @@ def _shared_wall_span(a: SolvedRoom, b: SolvedRoom, wall_t: int) -> int:
     return 0
 
 
-def _touches_exterior(room: SolvedRoom, plot_w: int, plot_l: int, ext_t: int) -> bool:
-    """True if room clear boundary sits at plot edge or inset by external wall thickness."""
+def _touches_open_exterior(
+    room: SolvedRoom,
+    plot_w: int,
+    plot_l: int,
+    ext_t: int,
+    open_sides: list[PlotSide],
+) -> bool:
+    """True only if room clear boundary sits on a side listed in open_sides."""
     tol = {0, ext_t}
+    open_set = set(open_sides)
     return (
-        room.x in tol
-        or room.y in tol
-        or (plot_w - room.x2) in tol
-        or (plot_l - room.y2) in tol
+        (PlotSide.LEFT in open_set and room.x in tol)
+        or (PlotSide.RIGHT in open_set and (plot_w - room.x2) in tol)
+        or (PlotSide.REAR in open_set and room.y in tol)
+        or (PlotSide.FRONT in open_set and (plot_l - room.y2) in tol)
     )
