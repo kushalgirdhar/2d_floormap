@@ -6,7 +6,7 @@ import pytest
 
 from floorplan_gen.exporter import FloorPlanPipeline
 from floorplan_gen.input_parser import build_spec_from_prompt, parse_plot_dimensions, parse_room_names
-from floorplan_gen.schema import RoomType
+from floorplan_gen.schema import PlotSide, RoomType
 from floorplan_gen.units import feet_to_units
 
 
@@ -28,9 +28,9 @@ def test_generate_from_plot_and_room_names_only(tmp_path: Path):
     spec = build_spec_from_prompt(
         plot_dimensions="25x50",
         rooms_text="2 bedrooms, kitchen, drawing room, lobby, 2 toilets, store, ots, staircase, porch",
-        orientation="north",
         spec_id="prompt_25x50",
     )
+    assert spec.open_sides == [PlotSide.FRONT]
     pipeline = FloorPlanPipeline(timeout_seconds=12.0)
     result = pipeline.run(spec)
     assert len(result.layout.rooms) == 11
