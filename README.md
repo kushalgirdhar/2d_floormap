@@ -11,8 +11,10 @@ Built purely with **computational geometry, constraint programming, graph topolo
 - **Plot + Room Names Mode:** Pass only `"25x50"` and `"2 bedrooms, kitchen, drawing room, lobby, 2 toilets, store, ots, staircase, porch"` to synthesize a complete layout automatically.
 - **Half-Inch Integer Source Model:** `1 unit = 0.5 inch` (`24 units/ft`) eliminates floating-point drift across solver constraints, `clear_internal` room dimensions, and `4.5"`/`9"` walls.
 - **Centralized Architectural Rules Engine:** Configurable room catalog (`enclosed`, `open`, `circulation`), 5 typed relationships (`DOOR_CONNECTION`, `OPEN_ARCH_CONNECTION`, `ADJACENCY`, `WINDOW_CONNECTION`, `VENTILATION_CONNECTION`), soft/mandatory zoning, and ventilation validation.
-- **Strict Pipeline Separation:** Layout solving (`OR-Tools`), topology (`NetworkX`), geometry (`Shapely`), symbols, SVG rendering (`drawsvg`), and multi-format export (`CairoSVG` / `ezdxf`) are strictly decoupled.
-- **Interactive Local Web UI:** Built-in browser studio (`scripts/run_ui.py`) for testing layouts, inspecting room schedules, and downloading `PNG`, `SVG`, `PDF`, and `DXF`.
+- **Strict Pipeline Separation:** Layout solving (`OR-Tools`), topology (`NetworkX`), geometry (`Shapely`), symbols, SVG/DXF rendering (`drawsvg` / `ezdxf` consuming the unified `SymbolBundle`), and multi-format export (`CairoSVG`) are strictly decoupled.
+- **Zero-Hardcoding Config (`configs/default_rules.json`):** Room catalog, aliases, relationship templates, zone bands, opening/door tags, solver weights/sizes, rendering styles, and Web UI presets are all driven by config.
+- **Party-Wall / `open_sides` Compliance:** Defaults to `["front"]` (typical Indian row-house plot; overridable via `--open-sides` or UI checkboxes) so windows/ventilators are never placed on neighbor party walls.
+- **Interactive Local Web UI:** Built-in browser studio (`scripts/run_ui.py`) for testing layouts, inspecting room schedules, and downloading `PNG`, `SVG`, `PDF`, and `DXF` with isolated per-plan export caching.
 
 ---
 
@@ -52,9 +54,10 @@ pip install -e ".[dev]"
 python scripts/generate.py \
   --plot "25x50" \
   --rooms "2 bedrooms, kitchen, drawing room, lobby, 2 toilets, store, ots, staircase, porch" \
-  --orientation north \
+  --open-sides front \
   --name my_25x50_plan
 ```
+*(Omit `--open-sides` to default to `front` only, or pass e.g. `--open-sides front rear left right` for a detached plot.)*
 
 Interactive CLI prompt:
 ```bash
