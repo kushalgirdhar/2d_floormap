@@ -255,6 +255,30 @@ class StyleConfig(BaseModel):
     base_font_min: float = 5.5
     base_font_max: float = 11.5
     png_scale: float = 2.0
+    show_main_gate: bool = True
+    main_gate_room_priority: list[RoomType] = Field(
+        default_factory=lambda: [
+            RoomType.PORCH,
+            RoomType.VERANDAH,
+            RoomType.LAWN,
+            RoomType.DRAWING_ROOM,
+            RoomType.LOBBY,
+            RoomType.LIVING_ROOM,
+        ]
+    )
+    main_gate_max_width_inches: float = 120.0
+    main_gate_min_width_inches: float = 48.0
+    main_gate_pillar_inches: float = 9.0
+    main_gate_color: str = "#000000"
+    main_gate_arc_color: str = "#7A2E28"
+    main_gate_label: str = "MAIN GATE"
+    show_main_gate_ramp: bool = True
+    main_gate_ramp_depth_inches: float = 42.0
+    main_gate_ramp_step_inches: float = 8.0
+    main_gate_ramp_color: str = "#666666"
+    main_gate_ramp_label: str = "RAMP UP"
+    footer_base_offset_inches: float = 24.0
+    footer_gate_clearance_inches: float = 28.0
 
 
 class UIPreset(BaseModel):

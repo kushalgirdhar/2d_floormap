@@ -67,7 +67,7 @@ class SymbolBundle:
     stairs: list[LinePrimitive | TextPrimitive]
     dimensions: list[LinePrimitive | TextPrimitive]
     labels: list[TextPrimitive]
-    extras: list[LinePrimitive | TextPrimitive]
+    extras: list[LinePrimitive | ArcPrimitive | TextPrimitive]
 
 
 def build_door_symbols(
@@ -374,10 +374,10 @@ def build_room_labels(
 def build_extra_cad_symbols(
     geom: GeometryModel,
     style: StyleConfig | None = None,
-) -> list[LinePrimitive | TextPrimitive]:
-    """Generate O.T.S. cross dashes, optional title, and area footer."""
+) -> list[LinePrimitive | ArcPrimitive | TextPrimitive]:
+    """Generate O.T.S. cross dashes, front Main Gate + driveway ramp, optional title, and area footer."""
     st = style or StyleConfig()
-    out: list[LinePrimitive | TextPrimitive] = []
+    out: list[LinePrimitive | ArcPrimitive | TextPrimitive] = []
     pw = units_to_inches(geom.layout.plot_width)
     pl = units_to_inches(geom.layout.plot_length)
 
@@ -405,12 +405,14 @@ def build_extra_cad_symbols(
             )
         )
 
+    extra_footer_drop = _add_main_gate_and_ramp(geom, st, out)
+
     area_sqft = units_to_sqft(geom.layout.plot_width, geom.layout.plot_length)
     footer_font = min(13.0, max(8.5, min(pw, pl) * 0.03))
     out.append(
         TextPrimitive(
             pw / 2.0,
-            pl + 24.0,
+            pl + st.footer_base_offset_inches + extra_footer_drop,
             f"AREA = {area_sqft:.0f} SQFT  ({geom.layout.floor.upper()})",
             font_size=footer_font,
             fill=st.label_color,
@@ -419,6 +421,142 @@ def build_extra_cad_symbols(
         )
     )
     return out
+
+
+def _add_main_gate_and_ramp(
+    geom: GeometryModel,
+    st: StyleConfig,
+    out: list[LinePrimitive | ArcPrimitive | TextPrimitive],
+) -> float:
+    """Draw front Main Gate (pillars + double-leaf inward swing) and driveway Ramp; return footer Y offset."""
+    if not st.show_main_gate or not geom.layout.rooms:
+        return 0.0
+
+    layout = geom.layout
+    pl = units_to_inches(layout.plot_length)
+    front_threshold = layout.plot_length - layout.external_wall_thickness
+    front_rooms = [r for r in layout.rooms if r.y2 >= front_threshold]
+    if not front_rooms:
+        max_y2 = max(r.y2 for r in layout.rooms)
+        front_rooms = [r for r in layout.rooms if r.y2 == max_y2]
+
+    gate_room: SolvedRoom | None = None
+    for rtype in st.main_gate_room_priority:
+        cand = [r for r in front_rooms if r.type == rtype]
+        if cand:
+            gate_room = max(cand, key=lambda r: r.width)
+            break
+    if gate_room is None:
+        gate_room = max(front_rooms, key=lambda r: r.width)
+
+    rx1 = units_to_inches(gate_room.x)
+    rx2 = units_to_inches(gate_room.x2)
+    room_w = rx2 - rx1
+    pillar = min(st.main_gate_pillar_inches, max(3.0, room_w * 0.08))
+    inner_avail = max(12.0, room_w - 2.0 * pillar)
+    gate_w = min(st.main_gate_max_width_inches, max(min(inner_avail, st.main_gate_min_width_inches), inner_avail))
+    mid_x = (rx1 + rx2) / 2.0
+    gx1 = mid_x - gate_w / 2.0
+    gx2 = mid_x + gate_w / 2.0
+    gy = pl
+    leaf_len = gate_w / 2.0
+
+    # Gate pillars at jambs
+    p_l = max(rx1, gx1 - pillar)
+    p_r = min(rx2, gx2 + pillar)
+    for px1, px2 in ((p_l, gx1), (gx2, p_r)):
+        if px2 - px1 > 0.5:
+            out.append(LinePrimitive(px1, gy - pillar, px2, gy - pillar, stroke=st.main_gate_color, stroke_width=1.1, layer="SYMBOLS"))
+            out.append(LinePrimitive(px1, gy, px2, gy, stroke=st.main_gate_color, stroke_width=1.1, layer="SYMBOLS"))
+            out.append(LinePrimitive(px1, gy - pillar, px1, gy, stroke=st.main_gate_color, stroke_width=1.1, layer="SYMBOLS"))
+            out.append(LinePrimitive(px2, gy - pillar, px2, gy, stroke=st.main_gate_color, stroke_width=1.1, layer="SYMBOLS"))
+
+    # Double-leaf inward gate panels + 90-degree swing arcs
+    out.append(LinePrimitive(gx1, gy, gx1, gy - leaf_len, stroke=st.main_gate_arc_color, stroke_width=st.door_leaf_width, layer="DOORS"))
+    out.append(
+        ArcPrimitive(
+            center_x=gx1,
+            center_y=gy,
+            start_x=gx1,
+            start_y=gy - leaf_len,
+            end_x=mid_x,
+            end_y=gy,
+            radius=leaf_len,
+            sweep_flag=1,
+            stroke=st.main_gate_arc_color,
+            stroke_width=st.door_arc_width,
+            layer="DOORS",
+        )
+    )
+    out.append(LinePrimitive(gx2, gy, gx2, gy - leaf_len, stroke=st.main_gate_arc_color, stroke_width=st.door_leaf_width, layer="DOORS"))
+    out.append(
+        ArcPrimitive(
+            center_x=gx2,
+            center_y=gy,
+            start_x=gx2,
+            start_y=gy - leaf_len,
+            end_x=mid_x,
+            end_y=gy,
+            radius=leaf_len,
+            sweep_flag=0,
+            stroke=st.main_gate_arc_color,
+            stroke_width=st.door_arc_width,
+            layer="DOORS",
+        )
+    )
+
+    ramp_d = 0.0
+    if st.show_main_gate_ramp and st.main_gate_ramp_depth_inches > 0:
+        ramp_d = st.main_gate_ramp_depth_inches
+        ry_end = gy + ramp_d
+        # Ramp side kerbs and road base
+        out.append(LinePrimitive(gx1, gy, gx1, ry_end, stroke=st.main_gate_color, stroke_width=0.9, layer="EXTRAS"))
+        out.append(LinePrimitive(gx2, gy, gx2, ry_end, stroke=st.main_gate_color, stroke_width=0.9, layer="EXTRAS"))
+        out.append(LinePrimitive(gx1, ry_end, gx2, ry_end, stroke=st.main_gate_color, stroke_width=0.9, layer="EXTRAS"))
+
+        # Subtle ramp slope lines
+        step = max(4.0, st.main_gate_ramp_step_inches)
+        y_line = gy + step
+        while y_line < ry_end - 2.0:
+            out.append(LinePrimitive(gx1 + 1.5, y_line, gx2 - 1.5, y_line, stroke=st.main_gate_ramp_color, stroke_width=0.45, dasharray="3,3", layer="EXTRAS"))
+            y_line += step
+
+        # Upward slope arrow (road -> porch)
+        arr_y1 = ry_end - 4.0
+        arr_y2 = gy + 4.0
+        out.append(LinePrimitive(mid_x, arr_y1, mid_x, arr_y2, stroke=st.main_gate_color, stroke_width=0.95, layer="SYMBOLS"))
+        out.append(LinePrimitive(mid_x - 3.5, arr_y2 + 6.0, mid_x, arr_y2, stroke=st.main_gate_color, stroke_width=0.95, layer="SYMBOLS"))
+        out.append(LinePrimitive(mid_x + 3.5, arr_y2 + 6.0, mid_x, arr_y2, stroke=st.main_gate_color, stroke_width=0.95, layer="SYMBOLS"))
+
+        ramp_font = min(8.0, max(5.5, gate_w * 0.07))
+        ramp_mid_y = (gy + ry_end) / 2.0 + ramp_font * 0.35
+        ramp_lbl_dx = max(11.0, gate_w * 0.20)
+        parts = st.main_gate_ramp_label.split(None, 1)
+        if len(parts) == 2:
+            out.append(TextPrimitive(mid_x - ramp_lbl_dx, ramp_mid_y, parts[0], font_size=ramp_font, fill=st.main_gate_color, bold=True, layer="LABELS"))
+            out.append(TextPrimitive(mid_x + ramp_lbl_dx, ramp_mid_y, parts[1], font_size=ramp_font, fill=st.main_gate_color, bold=True, layer="LABELS"))
+        else:
+            out.append(TextPrimitive(mid_x - ramp_lbl_dx, ramp_mid_y, st.main_gate_ramp_label, font_size=ramp_font, fill=st.main_gate_color, bold=True, layer="LABELS"))
+    else:
+        # Inward entry arrow when ramp is disabled
+        out.append(LinePrimitive(mid_x, gy + 10.0, mid_x, gy - 8.0, stroke=st.main_gate_color, stroke_width=0.9, layer="SYMBOLS"))
+        out.append(LinePrimitive(mid_x - 3.5, gy - 2.0, mid_x, gy - 8.0, stroke=st.main_gate_color, stroke_width=0.9, layer="SYMBOLS"))
+        out.append(LinePrimitive(mid_x + 3.5, gy - 2.0, mid_x, gy - 8.0, stroke=st.main_gate_color, stroke_width=0.9, layer="SYMBOLS"))
+
+    gate_font = min(9.5, max(6.5, gate_w * 0.08))
+    label_y = gy + ramp_d + 13.0
+    out.append(
+        TextPrimitive(
+            mid_x,
+            label_y,
+            st.main_gate_label,
+            font_size=gate_font,
+            fill=st.label_color,
+            bold=True,
+            layer="LABELS",
+        )
+    )
+    return ramp_d + st.footer_gate_clearance_inches
 
 
 def build_all_symbols(

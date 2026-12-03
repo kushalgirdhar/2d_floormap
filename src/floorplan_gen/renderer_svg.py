@@ -27,9 +27,17 @@ class SVGRenderer:
         pw = units_to_inches(geom.layout.plot_width)
         pl = units_to_inches(geom.layout.plot_length)
 
+        gate_pad = (
+            (st.main_gate_ramp_depth_inches if st.show_main_gate_ramp else 0.0)
+            + st.footer_base_offset_inches
+            + st.footer_gate_clearance_inches
+            + 20.0
+            if st.show_main_gate
+            else st.min_padding_inches
+        )
         padding = min(
             st.max_padding_inches,
-            max(st.min_padding_inches, max(pw, pl) * st.padding_factor),
+            max(st.min_padding_inches, gate_pad, max(pw, pl) * st.padding_factor),
         )
         total_w = pw + 2.0 * padding
         total_h = pl + 2.0 * padding
