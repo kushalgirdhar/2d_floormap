@@ -24,11 +24,17 @@ def main() -> None:
         "--rooms",
         help="Comma-separated room names, e.g. '2 bedrooms, kitchen, drawing room, lobby, 2 toilets, porch, staircase'",
     )
-    parser.add_argument("--orientation", choices=["north", "south", "east", "west"], help="Optional plot facing")
+    parser.add_argument(
+        "--open-sides",
+        nargs="+",
+        choices=["front", "rear", "left", "right"],
+        default=["front"],
+        help="Open exterior plot sides receiving daylight/ventilation (default: front)",
+    )
     parser.add_argument("--title", help="Optional heading title")
     parser.add_argument("--name", default="custom_plan", help="Output filename stem for custom mode")
     parser.add_argument("--interactive", action="store_true", help="Prompt interactively for plot and rooms")
-    parser.add_argument("--dataset", default="dataset_200_clean.json", help="Path to dataset JSON")
+    parser.add_argument("--dataset", default=None, help="Path to dataset JSON (auto-discovers from config if omitted)")
     parser.add_argument("--out", default="output", help="Output directory")
     parser.add_argument("--flex", action="store_true", help="Allow dimension flex when fitting tight plots")
     parser.add_argument("--formats", nargs="+", default=["svg", "png", "pdf", "dxf"])
@@ -37,18 +43,24 @@ def main() -> None:
     if args.interactive:
         plot_in = input("Enter plot dimensions (e.g. 25x50): ").strip()
         rooms_in = input("Enter rooms (e.g. 2 bedrooms, kitchen, drawing room, lobby, 2 toilets, porch): ").strip()
-        ori_in = input("Orientation [north/south/east/west or blank]: ").strip() or None
-        spec = build_spec_from_prompt(plot_in, rooms_in, orientation=ori_in, spec_id=args.name)
+        sides_raw = input("Open sides [comma/space-separated front,rear,left,right; default front]: ").strip()
+        open_sides = [s.strip() for s in sides_raw.replace(",", " ").split() if s.strip()] or ["front"]
+        spec = build_spec_from_prompt(plot_in, rooms_in, open_sides=open_sides, spec_id=args.name)
     elif args.plot and args.rooms:
         spec = build_spec_from_prompt(
             args.plot,
             args.rooms,
-            orientation=args.orientation,
+            open_sides=args.open_sides,
             title=args.title,
             spec_id=args.name,
         )
     elif args.id:
-        spec = load_entry_by_id(args.id, dataset_path=args.dataset, allow_dimension_flex=args.flex)
+        spec = load_entry_by_id(
+            args.id,
+            dataset_path=args.dataset,
+            allow_dimension_flex=args.flex,
+            open_sides=args.open_sides,
+        )
     else:
         parser.error("Provide either (--plot and --rooms), --id, or --interactive.")
 
