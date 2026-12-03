@@ -132,7 +132,22 @@
     "narrow_stair_threshold_inches": 66.0,
     "base_font_min": 5.5,
     "base_font_max": 11.5,
-    "png_scale": 2.0
+    "png_scale": 2.0,
+    "show_main_gate": true,
+    "main_gate_room_priority": ["porch", "verandah", "lawn", "drawing_room", "lobby", "living_room"],
+    "main_gate_max_width_inches": 120.0,
+    "main_gate_min_width_inches": 48.0,
+    "main_gate_pillar_inches": 9.0,
+    "main_gate_color": "#000000",
+    "main_gate_arc_color": "#7A2E28",
+    "main_gate_label": "MAIN GATE",
+    "show_main_gate_ramp": true,
+    "main_gate_ramp_depth_inches": 42.0,
+    "main_gate_ramp_step_inches": 8.0,
+    "main_gate_ramp_color": "#666666",
+    "main_gate_ramp_label": "RAMP UP",
+    "footer_base_offset_inches": 24.0,
+    "footer_gate_clearance_inches": 28.0
   },
   "ui": {
     "timeout_seconds": 12.0,
