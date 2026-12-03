@@ -54,6 +54,7 @@
     "snap_units": 6,
     "min_adjacency_overlap_units": 24,
     "min_ventilation_overlap_units": 24,
+    "min_non_adjacent_gap_units": 72,
     "staircase_max_width": 264,
     "staircase_max_length": 288,
     "front_open_room_types": ["porch", "verandah", "balcony", "lawn"],
@@ -90,7 +91,9 @@
       "zone_anchor_weight": 2,
       "flush_edge_reward": 150,
       "ventilation_miss_penalty": 200,
-      "center_hub_weight": 3
+      "center_hub_weight": 3,
+      "same_type_touch_penalty": 2000,
+      "wall_partner_miss_penalty": 900
     }
   },
   "style": {
@@ -453,6 +456,10 @@
     "reception_types": ["drawing_room"],
     "hub_types": ["lobby", "living_room", "dining_room", "corridor"],
     "primary_hub_labels": ["HALL", "LIVING ROOM", "FAMILY ROOM"],
+    "non_adjacent_same_types": ["toilet", "bathroom", "puja", "kitchen", "store"],
+    "wall_partner_rules": {
+      "toilet": "bedroom"
+    },
     "attachments": {
       "bedroom": {"parent_priority": ["lobby", "living_room", "dining_room", "corridor", "drawing_room", "porch"], "relationship": "DOOR_CONNECTION", "mandatory": true},
       "study": {"parent_priority": ["lobby", "living_room", "dining_room", "corridor", "drawing_room", "bedroom"], "relationship": "DOOR_CONNECTION", "mandatory": true},
