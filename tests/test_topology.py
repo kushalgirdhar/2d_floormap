@@ -143,3 +143,28 @@ def test_hall_is_primary_hub_with_no_duplicate_walkable_edges():
         if {r.source, r.target} == {"lobby", "lobby_2"}
     ]
     assert len(pair_rels) == 1
+
+
+def test_option_a_toilet_wiring_and_bedroom_wall_partner():
+    engine = ArchitecturalRulesEngine()
+    spec = PlotSpec(
+        width=feet_to_units(25),
+        length=feet_to_units(50),
+        rooms=[
+            RoomRequirement(id="lobby", type=RoomType.LOBBY),
+            RoomRequirement(id="bedroom_1", type=RoomType.BEDROOM),
+            RoomRequirement(id="bedroom_2", type=RoomType.BEDROOM),
+            RoomRequirement(id="toilet_1", type=RoomType.TOILET),
+            RoomRequirement(id="toilet_2", type=RoomType.TOILET),
+        ],
+    )
+    plan, report = TopologyBuilder(engine).build(spec)
+    assert report.is_valid, [e.message for e in report.errors]
+    # Option A: toilet_1 opens into lobby AND has soft adjacency to bedroom_1
+    assert plan.walkable_graph.has_edge("lobby", "toilet_1")
+    assert any(
+        r.relationship == RelationshipType.ADJACENCY and {r.source, r.target} == {"bedroom_1", "toilet_1"}
+        for r in plan.relationships
+    )
+    # 2nd toilet spreads to bedroom_2 instead of crowding lobby
+    assert plan.walkable_graph.has_edge("bedroom_2", "toilet_2")
