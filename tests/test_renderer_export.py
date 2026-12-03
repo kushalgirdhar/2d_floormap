@@ -32,6 +32,8 @@ def test_svg_png_pdf_dxf_export(tmp_path: Path):
     assert "<svg" in svg_text
     assert "BED ROOM" in svg_text
     assert "TEST FLOOR PLAN" in svg_text
+    assert "MAIN GATE" in svg_text
+    assert "RAMP" in svg_text
 
     # All export formats from the exact same finalized geometry model
     exported = pipeline.export_all(
@@ -42,12 +44,54 @@ def test_svg_png_pdf_dxf_export(tmp_path: Path):
         assert exported[fmt].stat().st_size > 200
     assert exported["png"].read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
 
-    # DXF parity: verify SymbolBundle layers (DIMENSIONS, DOORS, WINDOWS, WALLS) are exported
+    # DXF parity: verify SymbolBundle layers (DIMENSIONS, DOORS, WINDOWS, WALLS) + MAIN GATE text are exported
     doc = ezdxf.readfile(exported["dxf"])
     layers_present = {e.dxf.layer for e in doc.modelspace()}
     assert "WALLS" in layers_present
     assert "DOORS" in layers_present
     assert "DIMENSIONS" in layers_present
+    dxf_texts = [e.dxf.text for e in doc.modelspace() if e.dxftype() == "TEXT"]
+    assert any("MAIN GATE" in t for t in dxf_texts)
+
+
+def test_main_gate_and_ramp_work_without_porch_and_respect_toggle():
+    from floorplan_gen.schema import GeometryModel, SolvedLayout, StyleConfig
+    from floorplan_gen.symbols import ArcPrimitive, build_extra_cad_symbols
+
+    # Plan with NO Porch (only Lobby at Front) still gets Main Gate + Ramp
+    layout = SolvedLayout(
+        plot_width=feet_to_units(25),
+        plot_length=feet_to_units(30),
+        external_wall_thickness=18,
+        internal_wall_thickness=9,
+        rooms=[
+            SolvedRoom(
+                id="lobby",
+                type=RoomType.LOBBY,
+                category=RoomCategory.CIRCULATION,
+                label="LOBBY",
+                x=18,
+                y=18,
+                width=564,
+                length=684,
+            )
+        ],
+    )
+    geom = GeometryModel(
+        layout=layout,
+        walls=[],
+        doors=[],
+        windows=[],
+        plot_bounds=(0, 0, layout.plot_width, layout.plot_length),
+    )
+    extras_on = build_extra_cad_symbols(geom, style=StyleConfig(show_main_gate=True, show_main_gate_ramp=True))
+    assert any(isinstance(p, ArcPrimitive) for p in extras_on)
+    assert any(getattr(p, "text", "") == "MAIN GATE" for p in extras_on)
+    assert any(getattr(p, "text", "") == "RAMP" for p in extras_on)
+
+    extras_off = build_extra_cad_symbols(geom, style=StyleConfig(show_main_gate=False))
+    assert not any(isinstance(p, ArcPrimitive) for p in extras_off)
+    assert not any(getattr(p, "text", "") == "MAIN GATE" for p in extras_off)
 
 
 def test_narrow_staircase_uses_straight_flight():
