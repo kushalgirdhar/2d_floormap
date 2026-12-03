@@ -40,7 +40,7 @@ def inches_to_units(inches: int | float) -> int:
     doubled = round(float(inches) * UNITS_PER_INCH)
     if abs(float(inches) * UNITS_PER_INCH - doubled) > 1e-6:
         raise ValueError(
-            f"Measurement {inches!r} inches is not aligned to 0.5-inch integer units."
+            f"Measurement {inches!r} inches must be in 0.5-inch steps (for example: 4.5 or 9 inches)."
         )
     return int(doubled)
 
@@ -62,12 +62,14 @@ def parse_imperial(text: str) -> int:
     """
     cleaned = text.strip()
     if not cleaned:
-        raise ValueError("Empty dimension string")
+        raise ValueError("Measurement cannot be empty (for example: 25' or 10'-9\").")
 
     # Handle explicit bare feet or inches like "25'" or "9\""
     match = _IMPERIAL_PATTERN.match(cleaned)
     if not match or (match.group("feet") is None and match.group("inches") is None):
-        raise ValueError(f"Cannot parse imperial measurement: {text!r}")
+        raise ValueError(
+            f"Could not understand imperial measurement {text!r} (examples: 25', 10'-9\", 10'-10½\", or 10ft 9in)."
+        )
 
     feet = int(match.group("feet")) if match.group("feet") is not None else 0
     inches = int(match.group("inches")) if match.group("inches") is not None else 0
@@ -81,7 +83,9 @@ def parse_dimension_pair(text: str) -> tuple[int, int]:
     """Parse a 'W x L' imperial dimension string into (width_units, length_units)."""
     parts = re.split(r"\s*[xX×]\s*", text.strip(), maxsplit=1)
     if len(parts) != 2:
-        raise ValueError(f"Expected 'W x L' dimension pair, got: {text!r}")
+        raise ValueError(
+            f"Expected Width × Length dimensions, got {text!r} (for example: '25x50' or \"30'-0\\\" x 40'-0\\\"\")."
+        )
     return parse_imperial(parts[0]), parse_imperial(parts[1])
 
 

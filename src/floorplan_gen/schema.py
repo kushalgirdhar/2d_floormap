@@ -25,11 +25,13 @@ class RoomType(str, Enum):
     BATHROOM = "bathroom"
     PUJA = "puja"
     WARDROBE = "wardrobe"
+    STUDY = "study"
     OTS = "ots"
     PORCH = "porch"
     VERANDAH = "verandah"
     BALCONY = "balcony"
     UTILITY = "utility"
+    LAWN = "lawn"
     LOBBY = "lobby"
     CORRIDOR = "corridor"
     STAIRCASE = "staircase"
@@ -44,6 +46,13 @@ class ZoneName(str, Enum):
     SERVICE = "service"
 
 
+class PlotSide(str, Enum):
+    FRONT = "front"
+    REAR = "rear"
+    LEFT = "left"
+    RIGHT = "right"
+
+
 class RelationshipType(str, Enum):
     DOOR_CONNECTION = "DOOR_CONNECTION"
     OPEN_ARCH_CONNECTION = "OPEN_ARCH_CONNECTION"
@@ -52,18 +61,17 @@ class RelationshipType(str, Enum):
     VENTILATION_CONNECTION = "VENTILATION_CONNECTION"
 
 
+WALKABLE_RELATIONSHIPS: frozenset[RelationshipType] = frozenset({
+    RelationshipType.DOOR_CONNECTION,
+    RelationshipType.OPEN_ARCH_CONNECTION,
+})
+
+
 class WallKind(str, Enum):
     EXTERNAL = "external"
     INTERNAL = "internal"
     SHARED = "shared"
     OPEN_THRESHOLD = "open_threshold"
-
-
-class Orientation(str, Enum):
-    NORTH = "north"
-    SOUTH = "south"
-    EAST = "east"
-    WEST = "west"
 
 
 def _require_int(v: Any, name: str) -> int:
@@ -81,11 +89,170 @@ class RoomRuleConfig(BaseModel):
     requires_natural_light: bool = False
     requires_ventilation: bool = False
     provides_ventilation: bool = False
+    is_open_to_sky: bool = False
     preferred_zones: list[ZoneName] = Field(default_factory=list)
     mandatory_zones: list[ZoneName] = Field(default_factory=list)
     door_width: int = Field(default=72, ge=0)
     window_width: int = Field(default=0, ge=0)
     label_prefix: str = ""
+
+
+class RoomAliasRule(BaseModel):
+    alias: str
+    room_type: RoomType
+    label: str
+
+
+class AttachmentRule(BaseModel):
+    parent_priority: list[RoomType]
+    relationship: RelationshipType = RelationshipType.DOOR_CONNECTION
+    mandatory: bool = True
+
+
+class RelationshipTemplatesConfig(BaseModel):
+    entrance_types: list[RoomType] = Field(default_factory=lambda: [RoomType.PORCH, RoomType.VERANDAH])
+    reception_types: list[RoomType] = Field(default_factory=lambda: [RoomType.DRAWING_ROOM])
+    hub_types: list[RoomType] = Field(
+        default_factory=lambda: [RoomType.LOBBY, RoomType.LIVING_ROOM, RoomType.DINING_ROOM, RoomType.CORRIDOR]
+    )
+    primary_hub_labels: list[str] = Field(
+        default_factory=lambda: ["HALL", "LIVING ROOM", "FAMILY ROOM"]
+    )
+    attachments: dict[RoomType, AttachmentRule] = Field(default_factory=dict)
+    ventilation_pairs: list[tuple[RoomType, RoomType]] = Field(default_factory=list)
+
+
+class ZonesConfig(BaseModel):
+    rear_band: tuple[float, float] = (0.0, 0.42)
+    central_band: tuple[float, float] = (0.25, 0.78)
+    front_band: tuple[float, float] = (0.60, 1.0)
+    private_band: tuple[float, float] = (0.0, 0.55)
+    public_band: tuple[float, float] = (0.35, 1.0)
+    service_band: tuple[float, float] = (0.15, 0.80)
+
+
+class DoorTagRule(BaseModel):
+    max_width: int | None = None
+    tag: str
+
+
+class OpeningsConfig(BaseModel):
+    main_door_width: int = 84
+    room_door_width: int = 72
+    service_door_width: int = 60
+    arch_opening_width: int = 120
+    door_jamb_margin: int = 6
+    min_opening_span: int = 24
+    window_width: int = 96
+    kitchen_window_width: int = 72
+    ventilator_width: int = 48
+    window_height: int = 48
+    ventilator_height: int = 24
+    window_margin_threshold: int = 36
+    window_margin: int = 12
+    offset_step: int = 6
+    arch_tag: str = "O"
+    door_tags: list[DoorTagRule] = Field(
+        default_factory=lambda: [
+            DoorTagRule(max_width=60, tag="D3"),
+            DoorTagRule(max_width=66, tag="D2"),
+            DoorTagRule(max_width=None, tag="D1"),
+        ]
+    )
+    ventilator_room_types: list[RoomType] = Field(
+        default_factory=lambda: [RoomType.TOILET, RoomType.BATHROOM]
+    )
+    kitchen_window_tag: str = "KW"
+    default_window_tag: str = "W"
+    ventilator_tag: str = "V"
+    enforce_window_constraints: bool = False
+
+
+class SolverWeightsConfig(BaseModel):
+    rotation_penalty: int = 20
+    flex_target_deviation: int = 4
+    auto_target_deviation: int = 5
+    zone_miss_penalty: int = 400
+    preferred_rel_penalty: int = 80
+    space_fill_reward: int = 1
+    zone_anchor_weight: int = 2
+    flush_edge_reward: int = 18
+    ventilation_miss_penalty: int = 200
+    center_hub_weight: int = 3
+
+
+class SolverConfig(BaseModel):
+    timeout_seconds: float = 10.0
+    num_search_workers: int = 4
+    random_seed: int = 42
+    usable_area_factor: float = 0.85
+    area_scale_min: float = 0.65
+    area_scale_max: float = 1.35
+    snap_units: int = 6
+    min_adjacency_overlap_units: int = 24
+    min_ventilation_overlap_units: int = 24
+    staircase_max_width: int = 264
+    staircase_max_length: int = 288
+    front_open_room_types: list[RoomType] = Field(
+        default_factory=lambda: [RoomType.PORCH, RoomType.VERANDAH, RoomType.BALCONY, RoomType.LAWN]
+    )
+    expandable_room_types: list[RoomType] = Field(
+        default_factory=lambda: [RoomType.LOBBY, RoomType.LIVING_ROOM, RoomType.BEDROOM, RoomType.PORCH]
+    )
+    default_proportional_sizes: dict[RoomType, tuple[int, int]] = Field(default_factory=dict)
+    weights: SolverWeightsConfig = Field(default_factory=SolverWeightsConfig)
+
+
+class StyleConfig(BaseModel):
+    paper_color: str = "#FFFFFF"
+    wall_stroke_color: str = "#000000"
+    wall_stroke_width: float = 1.25
+    dashed_wall_color: str = "#444444"
+    dashed_wall_width: float = 0.9
+    dashed_wall_pattern: str = "5,4"
+    door_color: str = "#7A2E28"
+    door_leaf_width: float = 1.0
+    door_arc_width: float = 0.65
+    arch_color: str = "#B22222"
+    arch_dasharray: str = "4,3"
+    window_color: str = "#1B3B8C"
+    window_jamb_color: str = "#000000"
+    window_stroke_width: float = 0.8
+    stair_stroke_color: str = "#000000"
+    stair_arrow_color: str = "#222222"
+    ots_cross_color: str = "#CCCCCC"
+    ots_cross_width: float = 0.45
+    dim_color: str = "#5C3A2E"
+    dim_text_color: str = "#5C1916"
+    label_color: str = "#000000"
+    tag_color: str = "#333333"
+    font_family: str = "Liberation Serif, DejaVu Serif, Times New Roman, serif"
+    padding_factor: float = 0.16
+    min_padding_inches: float = 48.0
+    max_padding_inches: float = 120.0
+    scale_px_per_inch: float = 1.8
+    dim_offset_factor: float = 0.06
+    dim_offset_min: float = 18.0
+    dim_offset_max: float = 40.0
+    dim_tick_inches: float = 4.0
+    stair_tread_units: int = 20
+    narrow_stair_threshold_inches: float = 66.0
+    base_font_min: float = 5.5
+    base_font_max: float = 11.5
+    png_scale: float = 2.0
+
+
+class UIPreset(BaseModel):
+    label: str
+    plot: str
+    rooms: str
+    open_sides: list[PlotSide] = Field(default_factory=lambda: [PlotSide.FRONT])
+
+
+class UIConfig(BaseModel):
+    timeout_seconds: float = 12.0
+    prompt_presets: list[UIPreset] = Field(default_factory=list)
+    dataset_preset_ids: list[str] = Field(default_factory=lambda: ["378", "477", "511"])
 
 
 class RoomRequirement(BaseModel):
@@ -122,7 +289,7 @@ class PlotSpec(BaseModel):
     id: str = "custom"
     width: int = Field(gt=0)
     length: int = Field(gt=0)
-    orientation: Orientation | None = None
+    open_sides: list[PlotSide] = Field(default_factory=lambda: [PlotSide.FRONT])
     floor: str = "ground floor"
     external_wall_thickness: int = Field(default=18, ge=0)
     internal_wall_thickness: int = Field(default=9, ge=0)
@@ -184,6 +351,7 @@ class WallSegment(BaseModel):
     y2: int
     thickness: int = Field(ge=0)
     room_ids: list[str] = Field(default_factory=list)
+    exterior_side: PlotSide | None = None
     is_dashed: bool = False
 
     @field_validator("x1", "y1", "x2", "y2", "thickness", mode="before")
@@ -203,6 +371,7 @@ class DoorOpening(BaseModel):
     x2: int
     y2: int
     opening_direction: Literal["north", "south", "east", "west"]
+    hinge_at_end: bool = False
     swing_direction: Literal["clockwise", "counterclockwise"] = "clockwise"
     connected_rooms: tuple[str, str]
     is_arch: bool = False
@@ -238,7 +407,7 @@ class SolvedLayout(BaseModel):
     plot_length: int = Field(gt=0)
     external_wall_thickness: int = Field(ge=0)
     internal_wall_thickness: int = Field(ge=0)
-    orientation: Orientation | None = None
+    open_sides: list[PlotSide] = Field(default_factory=lambda: [PlotSide.FRONT])
     floor: str = "ground floor"
     title: str | None = None
     rooms: list[SolvedRoom]
@@ -255,6 +424,8 @@ class GeometryModel(BaseModel):
     doors: list[DoorOpening]
     windows: list[WindowOpening]
     plot_bounds: tuple[int, int, int, int]
+    unplaced_door_connections: list[tuple[str, str]] = Field(default_factory=list)
+    unplaced_required_windows: list[str] = Field(default_factory=list)
 
 
 class ValidationIssue(BaseModel):

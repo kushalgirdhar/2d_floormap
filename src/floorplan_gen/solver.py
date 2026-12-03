@@ -1,7 +1,8 @@
 """OR-Tools CP-SAT Layout Solver consuming Rules Engine and Topology outputs.
 
 Produces strictly integer half-inch SolvedLayout data with clear_internal room
-coordinates and zero rendering/SVG knowledge.
+coordinates, open_sides ventilation compliance, flush rectangular perimeter
+alignment, and zero rendering/SVG knowledge.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from ortools.sat.python import cp_model
 from floorplan_gen.rules.engine import ArchitecturalRulesEngine
 from floorplan_gen.rules.zoning import evaluate_zone_bounds
 from floorplan_gen.schema import (
+    PlotSide,
     PlotSpec,
     RelationshipRule,
     RelationshipType,
@@ -23,35 +25,22 @@ from floorplan_gen.schema import (
     ZoneName,
 )
 from floorplan_gen.topology import TopologyPlan
-from floorplan_gen.units import format_dimension_pair
-
-
-# Natural baseline dimensions (half-inch units) used when user omits target room dimensions.
-# Scaled proportionally to plot area while obeying catalog minimums.
-_DEFAULT_PROPORTIONAL_SIZES: dict[RoomType, tuple[int, int]] = {
-    RoomType.BEDROOM: (264, 312),      # 11' x 13'
-    RoomType.KITCHEN: (192, 240),      # 8' x 10'
-    RoomType.DRAWING_ROOM: (264, 288), # 11' x 12'
-    RoomType.LIVING_ROOM: (288, 336),  # 12' x 14'
-    RoomType.DINING_ROOM: (240, 264),  # 10' x 11'
-    RoomType.LOBBY: (264, 312),        # 11' x 13'
-    RoomType.CORRIDOR: (96, 216),      # 4' x 9'
-    RoomType.STAIRCASE: (168, 240),    # 7' x 10'
-    RoomType.PORCH: (264, 336),        # 11' x 14'
-    RoomType.VERANDAH: (216, 120),     # 9' x 5'
-    RoomType.BALCONY: (192, 96),       # 8' x 4'
-    RoomType.TOILET: (108, 168),       # 4'-6" x 7'
-    RoomType.BATHROOM: (120, 168),     # 5' x 7'
-    RoomType.STORE: (144, 144),        # 6' x 6'
-    RoomType.PUJA: (96, 120),          # 4' x 5'
-    RoomType.WARDROBE: (108, 120),     # 4'-6" x 5'
-    RoomType.OTS: (120, 108),          # 5' x 4'-6"
-    RoomType.UTILITY: (108, 192),      # 4'-6" x 8'
-}
+from floorplan_gen.units import format_dimension_pair, format_imperial, units_to_sqft
 
 
 class SolverError(RuntimeError):
     """Raised when OR-Tools cannot find a feasible architectural layout."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "SOLVER_INFEASIBLE",
+        suggestions: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.suggestions = suggestions
 
 
 @dataclass
@@ -69,10 +58,14 @@ class LayoutSolver:
     def __init__(
         self,
         rules_engine: ArchitecturalRulesEngine,
-        timeout_seconds: float = 10.0,
+        timeout_seconds: float | None = None,
     ) -> None:
         self.rules_engine = rules_engine
-        self.timeout_seconds = timeout_seconds
+        self.timeout_seconds = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else rules_engine.catalog.solver_config.timeout_seconds
+        )
 
     def solve(self, spec: PlotSpec, topology: TopologyPlan) -> SolvedLayout:
         """Solve non-overlapping room coordinates and dimensions in half-inch units."""
@@ -82,29 +75,34 @@ class LayoutSolver:
         ext_t = spec.external_wall_thickness
         int_t = spec.internal_wall_thickness
 
+        catalog = self.rules_engine.catalog
+        scfg = catalog.solver_config
+        weights = scfg.weights
+        front_open_types = set(scfg.front_open_room_types)
+        expandable_types = set(scfg.expandable_room_types)
+        prop_sizes = scfg.default_proportional_sizes
+
         rvars: dict[str, _RoomVars] = {}
         objective_terms: list[cp_model.LinearExpr] = []
-        catalog = self.rules_engine.catalog
 
-        # Pre-compute proportional auto-target scale when user omits room dimensions
+        # Proportional auto-target scaling when user omits room dimensions
         nominal_total_area = sum(
             (req.target_width * req.target_length)
             if (req.target_width and req.target_length)
             else (
-                _DEFAULT_PROPORTIONAL_SIZES.get(req.type, (192, 192))[0]
-                * _DEFAULT_PROPORTIONAL_SIZES.get(req.type, (192, 192))[1]
+                prop_sizes.get(req.type, (192, 192))[0]
+                * prop_sizes.get(req.type, (192, 192))[1]
             )
             for req in spec.rooms
         )
-        usable_area = max(1, (plot_w - 2 * ext_t) * (plot_l - ext_t) * 0.85)
-        area_scale = min(1.35, max(0.65, (usable_area / max(1, nominal_total_area)) ** 0.5))
+        usable_area = max(1, (plot_w - 2 * ext_t) * (plot_l - ext_t) * scfg.usable_area_factor)
+        raw_scale = (usable_area / max(1, nominal_total_area)) ** 0.5
+        area_scale = min(scfg.area_scale_max, max(scfg.area_scale_min, raw_scale))
 
         # 1. Room decision variables & boundary constraints
         for req in spec.rooms:
             min_w, min_l, cfg = self.rules_engine.effective_room_bounds(req)
-
-            # Open spaces (porch, verandah, utility, balcony) may extend to outer plot edge
-            is_front_open = req.type in {RoomType.PORCH, RoomType.VERANDAH, RoomType.BALCONY}
+            is_front_open = req.type in front_open_types
             x_min = ext_t
             x_max = plot_w - ext_t
             y_min = ext_t
@@ -114,13 +112,15 @@ class LayoutSolver:
             y = model.NewIntVar(y_min, y_max, f"y_{req.id}")
 
             rot_var: cp_model.IntVar | None = None
-            if (
+            has_fixed_target = (
                 req.target_width is not None
                 and req.target_length is not None
                 and not req.allow_dimension_flex
-            ):
+            )
+            if has_fixed_target:
                 tw, tl = req.target_width, req.target_length
-                if tw == tl:
+                assert tw is not None and tl is not None
+                if tw == tl or not req.allow_rotation:
                     w = model.NewIntVar(tw, tw, f"w_{req.id}")
                     l = model.NewIntVar(tl, tl, f"l_{req.id}")
                 else:
@@ -131,22 +131,28 @@ class LayoutSolver:
                     model.Add(l == tl).OnlyEnforceIf(rot_var.Not())
                     model.Add(w == tl).OnlyEnforceIf(rot_var)
                     model.Add(l == tw).OnlyEnforceIf(rot_var)
-                    # Slightly prefer unrotated orientation matching user input
-                    objective_terms.append(rot_var * 20)
+                    objective_terms.append(rot_var * weights.rotation_penalty)
             else:
                 low_dim = min(min_w, min_l)
-                max_w_bound = min(plot_w - 2 * ext_t, 264) if req.type == RoomType.STAIRCASE and req.target_width is None else (plot_w - 2 * ext_t)
-                max_l_bound = min(plot_l - ext_t, 288) if req.type == RoomType.STAIRCASE and req.target_length is None else (plot_l - ext_t)
+                max_w_bound = (
+                    min(plot_w - 2 * ext_t, scfg.staircase_max_width)
+                    if req.type == RoomType.STAIRCASE and req.target_width is None
+                    else (plot_w - 2 * ext_t)
+                )
+                max_l_bound = (
+                    min(plot_l - ext_t, scfg.staircase_max_length)
+                    if req.type == RoomType.STAIRCASE and req.target_length is None
+                    else (plot_l - ext_t)
+                )
                 w = model.NewIntVar(low_dim, max_w_bound, f"w_{req.id}")
                 l = model.NewIntVar(low_dim, max_l_bound, f"l_{req.id}")
-                # Enforce min_w x min_l in either orientation
+
                 ori = model.NewBoolVar(f"ori_{req.id}")
                 model.Add(w >= min_w).OnlyEnforceIf(ori.Not())
                 model.Add(l >= min_l).OnlyEnforceIf(ori.Not())
                 model.Add(w >= min_l).OnlyEnforceIf(ori)
                 model.Add(l >= min_w).OnlyEnforceIf(ori)
 
-                # Enforce configurable aspect ratio ceiling to prevent narrow strip rooms
                 ar_num = max(2, int(round(cfg.preferred_aspect_ratio_max * 2)))
                 model.Add(2 * w <= ar_num * l)
                 model.Add(2 * l <= ar_num * w)
@@ -155,25 +161,24 @@ class LayoutSolver:
                     if req.target_width is not None:
                         dw = model.NewIntVar(0, plot_w, f"dw_{req.id}")
                         model.AddAbsEquality(dw, w - req.target_width)
-                        objective_terms.append(dw * 4)
+                        objective_terms.append(dw * weights.flex_target_deviation)
                     if req.target_length is not None:
                         dl = model.NewIntVar(0, plot_l, f"dl_{req.id}")
                         model.AddAbsEquality(dl, l - req.target_length)
-                        objective_terms.append(dl * 4)
+                        objective_terms.append(dl * weights.flex_target_deviation)
                 else:
-                    # Auto-size proportional target when user only gave room name
-                    base_w, base_l = _DEFAULT_PROPORTIONAL_SIZES.get(req.type, (min_w, min_l))
-                    auto_w = min(max_w_bound, max(min_w, int(round((base_w * area_scale) / 6.0) * 6)))
-                    auto_l = min(max_l_bound, max(min_l, int(round((base_l * area_scale) / 6.0) * 6)))
+                    base_w, base_l = prop_sizes.get(req.type, (min_w, min_l))
+                    snap = max(1, scfg.snap_units)
+                    auto_w = min(max_w_bound, max(min_w, int(round((base_w * area_scale) / snap) * snap)))
+                    auto_l = min(max_l_bound, max(min_l, int(round((base_l * area_scale) / snap) * snap)))
                     dw = model.NewIntVar(0, plot_w, f"adw_{req.id}")
                     dl = model.NewIntVar(0, plot_l, f"adl_{req.id}")
                     model.AddAbsEquality(dw, w - auto_w)
                     model.AddAbsEquality(dl, l - auto_l)
-                    objective_terms.append(dw * 5)
-                    objective_terms.append(dl * 5)
-                    # Gentle encouragement for circulation/living rooms to utilize spare space
-                    if req.type in {RoomType.LOBBY, RoomType.LIVING_ROOM, RoomType.BEDROOM, RoomType.PORCH}:
-                        objective_terms.append(-(w + l))
+                    objective_terms.append(dw * weights.auto_target_deviation)
+                    objective_terms.append(dl * weights.auto_target_deviation)
+                    if req.type in expandable_types:
+                        objective_terms.append(-(w + l) * weights.space_fill_reward)
 
             model.Add(x + w <= x_max)
             model.Add(y + l <= y_max)
@@ -181,16 +186,13 @@ class LayoutSolver:
             # Zoning constraints from ArchitecturalRulesEngine
             mandatory_zones, preferred_zones = self.rules_engine.effective_zones(req)
             for z in mandatory_zones:
-                z_min, z_max = evaluate_zone_bounds(
-                    z, plot_l, self.rules_engine.zone_config, spec.orientation
-                )
+                z_min, z_max = evaluate_zone_bounds(z, plot_l, self.rules_engine.zone_config)
                 model.Add(2 * y + l >= 2 * z_min)
                 model.Add(2 * y + l <= 2 * z_max)
 
             if preferred_zones:
-                # Soft penalty if center Y leaves the combined preferred band
                 z_bounds = [
-                    evaluate_zone_bounds(z, plot_l, self.rules_engine.zone_config, spec.orientation)
+                    evaluate_zone_bounds(z, plot_l, self.rules_engine.zone_config)
                     for z in preferred_zones
                 ]
                 pref_min = min(b[0] for b in z_bounds)
@@ -198,7 +200,7 @@ class LayoutSolver:
                 in_pref = model.NewBoolVar(f"in_pref_{req.id}")
                 model.Add(2 * y + l >= 2 * pref_min).OnlyEnforceIf(in_pref)
                 model.Add(2 * y + l <= 2 * pref_max).OnlyEnforceIf(in_pref)
-                objective_terms.append(in_pref.Not() * 400)
+                objective_terms.append(in_pref.Not() * weights.zone_miss_penalty)
 
             rvars[req.id] = _RoomVars(x=x, y=y, w=w, l=l, rot=rot_var)
 
@@ -231,7 +233,6 @@ class LayoutSolver:
                 model.Add(b.y + b.l + gap <= a.y).OnlyEnforceIf(b_below)
                 model.AddBoolOr([b_left, b_right, b_above, b_below])
 
-                # Enforce / reward shared wall contact for relationships
                 rels = rel_by_pair.get(pair_key, [])
                 if rels:
                     min_span = max(
@@ -245,98 +246,178 @@ class LayoutSolver:
                                     RelationshipType.DOOR_CONNECTION,
                                     RelationshipType.OPEN_ARCH_CONNECTION,
                                 }
-                                else 24
+                                else scfg.min_adjacency_overlap_units
                             )
                         )
                         for r in rels
                     )
                     any_mandatory = any(r.mandatory for r in rels)
-                    self._add_shared_wall_constraint(
+                    touch_ind = model.NewBoolVar(f"rel_touch_{id_a}_{id_b}")
+                    self._add_touch_disjunction(
                         model=model,
                         a=a,
                         b=b,
-                        id_a=id_a,
-                        id_b=id_b,
+                        prefix=f"rel_{id_a}_{id_b}",
                         gap=gap,
                         min_span=min_span,
                         plot_w=plot_w,
                         plot_l=plot_l,
-                        b_left=b_left,
-                        b_right=b_right,
-                        b_above=b_above,
-                        b_below=b_below,
-                        mandatory=any_mandatory,
-                        objective_terms=objective_terms,
+                        indicator=touch_ind,
+                        sep_literals=(b_left, b_right, b_above, b_below),
                     )
+                    if any_mandatory:
+                        model.Add(touch_ind == 1)
+                    else:
+                        objective_terms.append(touch_ind.Not() * weights.preferred_rel_penalty)
 
-        # 3. Ventilation / Natural Light boundary constraints
+        # 3. Ventilation / Natural Light strictly on open_sides OR O.T.S./open provider
+        open_set = set(spec.open_sides)
+        req_by_id = {r.id: r for r in spec.rooms}
+
+        def _open_side_touches(r_id: str, r_type: RoomType, prefix: str) -> list[cp_model.IntVar]:
+            rv_r = rvars[r_id]
+            lits: list[cp_model.IntVar] = []
+            if PlotSide.LEFT in open_set:
+                lit = model.NewBoolVar(f"{prefix}_l_{r_id}")
+                model.Add(rv_r.x == ext_t).OnlyEnforceIf(lit)
+                lits.append(lit)
+            if PlotSide.RIGHT in open_set:
+                lit = model.NewBoolVar(f"{prefix}_r_{r_id}")
+                model.Add(rv_r.x + rv_r.w == plot_w - ext_t).OnlyEnforceIf(lit)
+                lits.append(lit)
+            if PlotSide.REAR in open_set:
+                lit = model.NewBoolVar(f"{prefix}_t_{r_id}")
+                model.Add(rv_r.y == ext_t).OnlyEnforceIf(lit)
+                lits.append(lit)
+            if PlotSide.FRONT in open_set:
+                lit = model.NewBoolVar(f"{prefix}_b_{r_id}")
+                if r_type in front_open_types:
+                    model.Add(rv_r.y + rv_r.l >= plot_l - ext_t).OnlyEnforceIf(lit)
+                else:
+                    model.Add(rv_r.y + rv_r.l == plot_l - ext_t).OnlyEnforceIf(lit)
+                lits.append(lit)
+            return lits
+
+        # Entry porches must stay on front road (or an open exterior side), never sealed inside
+        for req in spec.rooms:
+            if req.type == RoomType.PORCH:
+                rv_p = rvars[req.id]
+                if PlotSide.FRONT in open_set:
+                    model.Add(rv_p.y + rv_p.l >= plot_l - ext_t)
+                elif open_set:
+                    model.AddBoolOr(_open_side_touches(req.id, req.type, "porch_ext"))
+
         vent_providers = [
             r.id for r in spec.rooms if catalog.get(r.type).provides_ventilation
         ]
+        # Roofed open spaces (porch/verandah/balcony) only ventilate neighbors if open to an open_side
+        vp_open_lits: dict[str, list[cp_model.IntVar]] = {}
+        for vp_id in vent_providers:
+            vp_req = req_by_id[vp_id]
+            if not catalog.get(vp_req.type).is_open_to_sky:
+                vp_open_lits[vp_id] = _open_side_touches(vp_id, vp_req.type, "vp_ext")
+
         for req in spec.rooms:
             cfg = catalog.get(req.type)
             if not (cfg.requires_natural_light or cfg.requires_ventilation):
                 continue
             rv = rvars[req.id]
-            touch_opts: list[cp_model.IntVar] = []
+            touch_opts = _open_side_touches(req.id, req.type, "ext")
 
-            # Exterior boundary options
-            t_ext_l = model.NewBoolVar(f"ext_l_{req.id}")
-            t_ext_r = model.NewBoolVar(f"ext_r_{req.id}")
-            t_ext_t = model.NewBoolVar(f"ext_t_{req.id}")
-            t_ext_b = model.NewBoolVar(f"ext_b_{req.id}")
-            model.Add(rv.x == ext_t).OnlyEnforceIf(t_ext_l)
-            model.Add(rv.x + rv.w == plot_w - ext_t).OnlyEnforceIf(t_ext_r)
-            model.Add(rv.y == ext_t).OnlyEnforceIf(t_ext_t)
-            model.Add(rv.y + rv.l == plot_l - ext_t).OnlyEnforceIf(t_ext_b)
-            touch_opts.extend([t_ext_l, t_ext_r, t_ext_t, t_ext_b])
-
-            # Adjacent to O.T.S. or open ventilation provider options
             for vp_id in vent_providers:
                 if vp_id == req.id:
                     continue
+                if vp_id in vp_open_lits and not vp_open_lits[vp_id]:
+                    continue
                 vp = rvars[vp_id]
                 vp_touch = model.NewBoolVar(f"vent_{req.id}_{vp_id}")
-                self._link_touch_indicator(
-                    model, rv, vp, f"v_{req.id}_{vp_id}", int_t, 24, plot_w, plot_l, vp_touch
+                self._add_touch_disjunction(
+                    model=model,
+                    a=rv,
+                    b=vp,
+                    prefix=f"v_{req.id}_{vp_id}",
+                    gap=int_t,
+                    min_span=scfg.min_ventilation_overlap_units,
+                    plot_w=plot_w,
+                    plot_l=plot_l,
+                    indicator=vp_touch,
                 )
+                if vp_id in vp_open_lits:
+                    model.AddBoolOr([vp_touch.Not(), *vp_open_lits[vp_id]])
                 touch_opts.append(vp_touch)
 
-            model.AddBoolOr(touch_opts)
+            if catalog.openings.enforce_window_constraints:
+                if not touch_opts:
+                    raise SolverError(
+                        f"Room {req.id!r} requires light/ventilation, but plot has no usable open side or O.T.S."
+                    )
+                model.AddBoolOr(touch_opts)
+            elif touch_opts:
+                vent_ok = model.NewBoolVar(f"vent_ok_{req.id}")
+                model.AddBoolOr(touch_opts).OnlyEnforceIf(vent_ok)
+                objective_terms.append(vent_ok.Not() * weights.ventilation_miss_penalty)
 
-        # 4. Zone-aligned compactness & front/rear anchoring
+        # 4. Zone-aligned anchoring + Center Hub + Flush Rectangular Outer Shell alignment
+        flush_w = weights.flush_edge_reward
+        hub_types = set(catalog.relationship_templates.hub_types)
+        primary_labels = {lbl.upper() for lbl in catalog.relationship_templates.primary_hub_labels}
         for req in spec.rooms:
             rv = rvars[req.id]
             _, pref_zones = self.rules_engine.effective_zones(req)
+            is_central_hub = (
+                (req.type in hub_types or (req.label or "").upper() in primary_labels)
+                and ZoneName.CENTRAL in pref_zones
+                and ZoneName.FRONT not in pref_zones
+                and ZoneName.REAR not in pref_zones
+            )
             if ZoneName.FRONT in pref_zones:
-                # Pull front-entrance spaces (Porch, Verandah) toward bottom edge (plot_l)
-                objective_terms.append((plot_l - rv.y - rv.l) * 2)
+                objective_terms.append((plot_l - rv.y - rv.l) * weights.zone_anchor_weight)
             elif ZoneName.REAR in pref_zones and ZoneName.CENTRAL not in pref_zones:
-                # Pull private/rear spaces (Bedrooms) toward top edge (0)
-                objective_terms.append(rv.y * 2)
+                objective_terms.append(rv.y * weights.zone_anchor_weight)
             else:
-                # Gently center central spaces
-                dist_mid = model.NewIntVar(0, plot_l, f"mid_{req.id}")
-                model.AddAbsEquality(dist_mid, 2 * rv.y + rv.l - plot_l)
-                objective_terms.append(dist_mid)
-            objective_terms.append(rv.x)
+                dist_mid_y = model.NewIntVar(0, plot_l, f"midy_{req.id}")
+                model.AddAbsEquality(dist_mid_y, 2 * rv.y + rv.l - plot_l)
+                w_center = weights.center_hub_weight if is_central_hub else 1
+                objective_terms.append(dist_mid_y * w_center)
+                if is_central_hub and weights.center_hub_weight > 0:
+                    dist_mid_x = model.NewIntVar(0, plot_w, f"midx_{req.id}")
+                    model.AddAbsEquality(dist_mid_x, 2 * rv.x + rv.w - plot_w)
+                    objective_terms.append(dist_mid_x * weights.center_hub_weight)
+
+            # Encourage perimeter rooms (not central hall hubs) to snap flush to plot edges
+            if flush_w > 0 and not is_central_hub:
+                at_l = model.NewBoolVar(f"fl_l_{req.id}")
+                at_r = model.NewBoolVar(f"fl_r_{req.id}")
+                model.Add(rv.x == ext_t).OnlyEnforceIf(at_l)
+                model.Add(rv.x + rv.w == plot_w - ext_t).OnlyEnforceIf(at_r)
+                objective_terms.append(at_l.Not() * flush_w)
+                objective_terms.append(at_r.Not() * flush_w)
+
+                if ZoneName.REAR in pref_zones and ZoneName.CENTRAL not in pref_zones:
+                    at_t = model.NewBoolVar(f"fl_t_{req.id}")
+                    model.Add(rv.y == ext_t).OnlyEnforceIf(at_t)
+                    objective_terms.append(at_t.Not() * flush_w)
+                if ZoneName.FRONT in pref_zones:
+                    at_b = model.NewBoolVar(f"fl_b_{req.id}")
+                    front_y = plot_l if req.type in front_open_types else (plot_l - ext_t)
+                    model.Add(rv.y + rv.l == front_y).OnlyEnforceIf(at_b)
+                    objective_terms.append(at_b.Not() * flush_w)
 
         if objective_terms:
             model.Minimize(sum(objective_terms))
 
         solver = cp_model.CpSolver()
         solver.parameters.max_time_in_seconds = self.timeout_seconds
-        solver.parameters.num_search_workers = 4
-        solver.parameters.random_seed = 42
+        solver.parameters.num_search_workers = scfg.num_search_workers
+        solver.parameters.random_seed = scfg.random_seed
 
         status = solver.Solve(model)
         if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-            raise SolverError(
-                f"OR-Tools CP-SAT failed to find a valid layout (status={solver.StatusName(status)})."
-            )
+            raise self._diagnose_infeasibility(spec, solver.StatusName(status))
 
         solved_rooms: list[SolvedRoom] = []
         staircases: list[StaircaseSpec] = []
+        tread_units = catalog.style.stair_tread_units
         for req in spec.rooms:
             rv = rvars[req.id]
             rx = int(solver.Value(rv.x))
@@ -361,14 +442,14 @@ class LayoutSolver:
                 )
             )
             if req.type == RoomType.STAIRCASE:
-                staircases.append(StaircaseSpec(room_id=req.id))
+                staircases.append(StaircaseSpec(room_id=req.id, tread_units=tread_units))
 
         return SolvedLayout(
             plot_width=plot_w,
             plot_length=plot_l,
             external_wall_thickness=ext_t,
             internal_wall_thickness=int_t,
-            orientation=spec.orientation,
+            open_sides=list(spec.open_sides),
             floor=spec.floor,
             title=spec.title,
             rooms=solved_rooms,
@@ -378,64 +459,7 @@ class LayoutSolver:
         )
 
     @staticmethod
-    def _add_shared_wall_constraint(
-        model: cp_model.CpModel,
-        a: _RoomVars,
-        b: _RoomVars,
-        id_a: str,
-        id_b: str,
-        gap: int,
-        min_span: int,
-        plot_w: int,
-        plot_l: int,
-        b_left: cp_model.IntVar,
-        b_right: cp_model.IntVar,
-        b_above: cp_model.IntVar,
-        b_below: cp_model.IntVar,
-        mandatory: bool,
-        objective_terms: list[cp_model.LinearExpr],
-    ) -> None:
-        tl = model.NewBoolVar(f"tl_{id_a}_{id_b}")
-        tr = model.NewBoolVar(f"tr_{id_a}_{id_b}")
-        ta = model.NewBoolVar(f"ta_{id_a}_{id_b}")
-        tb = model.NewBoolVar(f"tb_{id_a}_{id_b}")
-
-        model.AddImplication(tl, b_left)
-        model.AddImplication(tr, b_right)
-        model.AddImplication(ta, b_above)
-        model.AddImplication(tb, b_below)
-
-        model.Add(a.x + a.w + gap == b.x).OnlyEnforceIf(tl)
-        model.Add(b.x + b.w + gap == a.x).OnlyEnforceIf(tr)
-        model.Add(a.y + a.l + gap == b.y).OnlyEnforceIf(ta)
-        model.Add(b.y + b.l + gap == a.y).OnlyEnforceIf(tb)
-
-        # Overlap span checks
-        ov_y = model.NewIntVar(-plot_l, plot_l, f"ovy_{id_a}_{id_b}")
-        model.Add(ov_y <= a.y + a.l - b.y)
-        model.Add(ov_y <= b.y + b.l - a.y)
-        model.Add(ov_y <= a.l)
-        model.Add(ov_y <= b.l)
-        model.Add(ov_y >= min_span).OnlyEnforceIf(tl)
-        model.Add(ov_y >= min_span).OnlyEnforceIf(tr)
-
-        ov_x = model.NewIntVar(-plot_w, plot_w, f"ovx_{id_a}_{id_b}")
-        model.Add(ov_x <= a.x + a.w - b.x)
-        model.Add(ov_x <= b.x + b.w - a.x)
-        model.Add(ov_x <= a.w)
-        model.Add(ov_x <= b.w)
-        model.Add(ov_x >= min_span).OnlyEnforceIf(ta)
-        model.Add(ov_x >= min_span).OnlyEnforceIf(tb)
-
-        if mandatory:
-            model.AddBoolOr([tl, tr, ta, tb])
-        else:
-            touched = model.NewBoolVar(f"touched_pref_{id_a}_{id_b}")
-            model.AddBoolOr([tl, tr, ta, tb]).OnlyEnforceIf(touched)
-            objective_terms.append(touched.Not() * 80)
-
-    @staticmethod
-    def _link_touch_indicator(
+    def _add_touch_disjunction(
         model: cp_model.CpModel,
         a: _RoomVars,
         b: _RoomVars,
@@ -445,11 +469,19 @@ class LayoutSolver:
         plot_w: int,
         plot_l: int,
         indicator: cp_model.IntVar,
+        sep_literals: tuple[cp_model.IntVar, cp_model.IntVar, cp_model.IntVar, cp_model.IntVar] | None = None,
     ) -> None:
         tl = model.NewBoolVar(f"{prefix}_tl")
         tr = model.NewBoolVar(f"{prefix}_tr")
         ta = model.NewBoolVar(f"{prefix}_ta")
         tb = model.NewBoolVar(f"{prefix}_tb")
+
+        if sep_literals is not None:
+            b_left, b_right, b_above, b_below = sep_literals
+            model.AddImplication(tl, b_left)
+            model.AddImplication(tr, b_right)
+            model.AddImplication(ta, b_above)
+            model.AddImplication(tb, b_below)
 
         model.Add(a.x + a.w + gap == b.x).OnlyEnforceIf(tl)
         model.Add(b.x + b.w + gap == a.x).OnlyEnforceIf(tr)
@@ -459,13 +491,89 @@ class LayoutSolver:
         ov_y = model.NewIntVar(-plot_l, plot_l, f"{prefix}_ovy")
         model.Add(ov_y <= a.y + a.l - b.y)
         model.Add(ov_y <= b.y + b.l - a.y)
+        model.Add(ov_y <= a.l)
+        model.Add(ov_y <= b.l)
         model.Add(ov_y >= min_span).OnlyEnforceIf(tl)
         model.Add(ov_y >= min_span).OnlyEnforceIf(tr)
 
         ov_x = model.NewIntVar(-plot_w, plot_w, f"{prefix}_ovx")
         model.Add(ov_x <= a.x + a.w - b.x)
         model.Add(ov_x <= b.x + b.w - a.x)
+        model.Add(ov_x <= a.w)
+        model.Add(ov_x <= b.w)
         model.Add(ov_x >= min_span).OnlyEnforceIf(ta)
         model.Add(ov_x >= min_span).OnlyEnforceIf(tb)
 
         model.AddBoolOr([tl, tr, ta, tb]).OnlyEnforceIf(indicator)
+
+    def _diagnose_infeasibility(self, spec: PlotSpec, status_name: str) -> SolverError:
+        """Translate raw CP-SAT failure into an actionable architectural explanation."""
+        catalog = self.rules_engine.catalog
+        ext_t = catalog.external_wall_thickness
+        internal_w = max(0, spec.width - 2 * ext_t)
+        internal_l = max(0, spec.length - 2 * ext_t)
+        open_set = set(spec.open_sides)
+        open_names = ", ".join(s.value for s in spec.open_sides) or "none"
+
+        open_perimeter = (
+            (internal_w if PlotSide.FRONT in open_set else 0)
+            + (internal_w if PlotSide.REAR in open_set else 0)
+            + (internal_l if PlotSide.LEFT in open_set else 0)
+            + (internal_l if PlotSide.RIGHT in open_set else 0)
+        )
+
+        vent_rooms = [
+            r for r in spec.rooms
+            if catalog.get(r.type).requires_natural_light or catalog.get(r.type).requires_ventilation
+        ]
+        has_sky_open = any(catalog.get(r.type).is_open_to_sky for r in spec.rooms)
+        front_porches = [r for r in spec.rooms if r.type == RoomType.PORCH]
+
+        def _min_edge(req) -> int:
+            cfg = catalog.get(req.type)
+            if not req.allow_dimension_flex and req.target_width and req.target_length:
+                return min(req.target_width, req.target_length) if req.allow_rotation else req.target_width
+            return min(cfg.minimum_width, cfg.minimum_length)
+
+        min_frontage = sum(_min_edge(r) for r in vent_rooms) + sum(_min_edge(r) for r in front_porches)
+
+        if catalog.openings.enforce_window_constraints and not has_sky_open and vent_rooms and min_frontage > open_perimeter:
+            names = ", ".join(r.id for r in vent_rooms)
+            return SolverError(
+                f"Cannot give outside windows to all {len(vent_rooms)} spaces ({names}) with only [{open_names}] open and no O.T.S.: "
+                f"they need {format_imperial(min_frontage, compact=True)} of open frontage, but only "
+                f"{format_imperial(open_perimeter, compact=True)} is open (for example: add 'ots' or check Rear/Left/Right).",
+                code="INSUFFICIENT_OPEN_PERIMETER_WITHOUT_OTS",
+                suggestions=("add_ots", "enable_rear"),
+            )
+
+        if catalog.openings.enforce_window_constraints and not has_sky_open and len(open_set) == 1 and len(vent_rooms) >= 3:
+            names = ", ".join(r.id for r in vent_rooms)
+            return SolverError(
+                f"Cannot connect {len(vent_rooms)} daylight rooms ({names}) plus lobby doors along one "
+                f"[{open_names}] wall ({format_imperial(open_perimeter, compact=True)}) without an O.T.S. shaft "
+                "(for example: add 'ots' to your rooms or enable Rear/Left/Right).",
+                code="SINGLE_OPEN_SIDE_VENTILATION_DEADLOCK",
+                suggestions=("add_ots", "enable_rear"),
+            )
+
+        min_area = 0
+        for r in spec.rooms:
+            cfg = catalog.get(r.type)
+            w = r.target_width if (not r.allow_dimension_flex and r.target_width) else cfg.minimum_width
+            l = r.target_length if (not r.allow_dimension_flex and r.target_length) else cfg.minimum_length
+            min_area += w * l
+        plot_area = internal_w * internal_l
+        if min_area > plot_area:
+            return SolverError(
+                f"Rooms need at least {round(units_to_sqft(min_area, 1), 1)} sq.ft, which exceeds the usable "
+                f"{round(units_to_sqft(plot_area, 1), 1)} sq.ft interior (for example: remove one room or increase plot size).",
+                code="PLOT_AREA_EXCEEDED",
+            )
+
+        return SolverError(
+            f"Could not arrange all {len(spec.rooms)} rooms and required doorways inside "
+            f"{format_imperial(spec.width, compact=True)} × {format_imperial(spec.length, compact=True)} without overlap "
+            f"(for example: add a central 'lobby', reduce one room, or increase plot size). (status={status_name})",
+            code="SOLVER_INFEASIBLE",
+        )

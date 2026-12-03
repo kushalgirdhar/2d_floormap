@@ -12,7 +12,8 @@ from floorplan_gen.geometry import GeometryArtifacts, GeometryBuilder
 from floorplan_gen.renderer_dxf import DXFRenderer
 from floorplan_gen.renderer_svg import SVGRenderer
 from floorplan_gen.rules.engine import ArchitecturalRulesEngine
-from floorplan_gen.schema import PlotSpec, SolvedLayout, ValidationReport
+from floorplan_gen.schema import PlotSpec, SolvedLayout
+from floorplan_gen.solver import LayoutSolver
 from floorplan_gen.symbols import SymbolBundle, build_all_symbols
 from floorplan_gen.topology import TopologyBuilder, TopologyPlan
 from floorplan_gen.validation import (
@@ -20,7 +21,6 @@ from floorplan_gen.validation import (
     validate_geometry_gate,
     validate_layout_gate,
 )
-from floorplan_gen.solver import LayoutSolver
 
 
 @dataclass
@@ -40,13 +40,14 @@ class FloorPlanPipeline:
     def __init__(
         self,
         rules_engine: ArchitecturalRulesEngine | None = None,
-        timeout_seconds: float = 10.0,
+        timeout_seconds: float | None = None,
     ) -> None:
         self.rules_engine = rules_engine or ArchitecturalRulesEngine()
+        style = self.rules_engine.catalog.style
         self.topology_builder = TopologyBuilder(self.rules_engine)
         self.solver = LayoutSolver(self.rules_engine, timeout_seconds=timeout_seconds)
         self.geometry_builder = GeometryBuilder(self.rules_engine)
-        self.svg_renderer = SVGRenderer()
+        self.svg_renderer = SVGRenderer(style=style)
         self.dxf_renderer = DXFRenderer()
 
     def run(self, spec: PlotSpec, show_tags: bool = True) -> PipelineResult:
@@ -71,14 +72,30 @@ class FloorPlanPipeline:
         # Stage 5: Layout Validation Gate
         layout_report = validate_layout_gate(spec, layout, self.rules_engine)
         warnings.extend(w.message for w in layout_report.warnings)
+        vent_warned_rooms = {
+            rid
+            for w in layout_report.warnings
+            if w.code == "VENTILATION_MISSING"
+            for rid in w.room_ids
+        }
 
         # Stage 6: Shapely Geometry Generation + Geometry Validation Gate
         artifacts = self.geometry_builder.build(layout)
-        geom_report = validate_geometry_gate(artifacts.model)
-        warnings.extend(w.message for w in geom_report.warnings)
+        geom_report = validate_geometry_gate(
+            artifacts.model,
+            enforce_required_windows=self.rules_engine.catalog.openings.enforce_window_constraints,
+        )
+        for gw in geom_report.warnings:
+            if gw.code == "MISSING_REQUIRED_WINDOW" and gw.room_ids and all(r in vent_warned_rooms for r in gw.room_ids):
+                continue
+            warnings.append(gw.message)
 
         # Stage 7: Architectural Symbols
-        symbols = build_all_symbols(artifacts.model, show_tags=show_tags)
+        symbols = build_all_symbols(
+            artifacts.model,
+            style=self.rules_engine.catalog.style,
+            show_tags=show_tags,
+        )
 
         # Stage 8: Pure SVG Rendering
         svg_drawing = self.svg_renderer.render(artifacts, symbols)
@@ -99,12 +116,15 @@ class FloorPlanPipeline:
         out_dir: Path | str,
         stem: str,
         formats: tuple[str, ...] = ("svg", "png", "pdf", "dxf"),
-        png_scale: float = 2.0,
+        png_scale: float | None = None,
     ) -> dict[str, Path]:
         """Stage 9: Export SVG, PNG, PDF, and optional DXF from the exact same model."""
         out_root = Path(out_dir)
         out_root.mkdir(parents=True, exist_ok=True)
         exported: dict[str, Path] = {}
+        effective_png_scale = (
+            png_scale if png_scale is not None else self.rules_engine.catalog.style.png_scale
+        )
 
         svg_str = result.svg_drawing.as_svg()
         svg_bytes = svg_str.encode("utf-8")
@@ -119,8 +139,8 @@ class FloorPlanPipeline:
             cairosvg.svg2png(
                 bytestring=svg_bytes,
                 write_to=str(p),
-                background_color="white",
-                scale=png_scale,
+                background_color=self.rules_engine.catalog.style.paper_color,
+                scale=effective_png_scale,
             )
             exported["png"] = p
 
@@ -131,7 +151,7 @@ class FloorPlanPipeline:
 
         if "dxf" in formats:
             p = out_root / f"{stem}.dxf"
-            self.dxf_renderer.export(result.artifacts, p)
+            self.dxf_renderer.export(result.artifacts, p, symbols=result.symbols)
             exported["dxf"] = p
 
         return exported

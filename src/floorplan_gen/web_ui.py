@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import threading
+import uuid
+from collections import OrderedDict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from typing import Any
 
 import cairosvg
@@ -13,11 +15,50 @@ import cairosvg
 from floorplan_gen.dataset_adapter import load_entry_by_id
 from floorplan_gen.exporter import FloorPlanPipeline, PipelineResult
 from floorplan_gen.input_parser import build_spec_from_prompt
+from floorplan_gen.rules.catalog import RoomCatalog
+from floorplan_gen.solver import SolverError
 from floorplan_gen.units import format_imperial, units_to_sqft
 from floorplan_gen.validation import ValidationGateError
 
-_DATASET_PATH = Path("dataset_200_clean.json")
-_LATEST_RESULTS: dict[str, PipelineResult] = {}
+_MAX_CACHED_PLANS = 32
+_RESULT_CACHE: OrderedDict[str, PipelineResult] = OrderedDict()
+_CACHE_LOCK = threading.Lock()
+
+
+def _store_plan_result(result: PipelineResult) -> str:
+    """Store a pipeline result under a unique plan_id and bound cache size."""
+    plan_id = uuid.uuid4().hex[:12]
+    with _CACHE_LOCK:
+        _RESULT_CACHE[plan_id] = result
+        while len(_RESULT_CACHE) > _MAX_CACHED_PLANS:
+            _RESULT_CACHE.popitem(last=False)
+    return plan_id
+
+
+def _get_plan_result(plan_id: str | None = None) -> PipelineResult | None:
+    """Return a cached plan by ID, or the most recent plan when plan_id is omitted."""
+    with _CACHE_LOCK:
+        if plan_id is not None:
+            return _RESULT_CACHE.get(plan_id)
+        if not _RESULT_CACHE:
+            return None
+        latest_key = next(reversed(_RESULT_CACHE))
+        return _RESULT_CACHE[latest_key]
+
+
+def get_ui_config_payload() -> dict[str, Any]:
+    """Return config-driven presets and dataset availability for the UI."""
+    catalog = RoomCatalog.from_file()
+    try:
+        dataset_available = catalog.resolve_default_dataset_path().exists()
+    except Exception:
+        dataset_available = False
+    return {
+        "ok": True,
+        "dataset_available": dataset_available,
+        "prompt_presets": [p.model_dump(mode="json") for p in catalog.ui.prompt_presets],
+        "dataset_preset_ids": list(catalog.ui.dataset_preset_ids) if dataset_available else [],
+    }
 
 
 def generate_plan_payload(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -25,35 +66,43 @@ def generate_plan_payload(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]
     mode = payload.get("mode", "prompt")
     show_tags = bool(payload.get("show_tags", True))
     flex = bool(payload.get("flex", False))
-    dataset_path = payload.get("dataset_path") or _DATASET_PATH
+    dataset_path = payload.get("dataset_path")
+    open_sides = payload.get("open_sides")
+    catalog = RoomCatalog.from_file()
 
     try:
         if mode == "dataset":
             entry_id = str(payload.get("dataset_id", "")).strip()
             if not entry_id:
                 return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Please select a dataset ID."}
-            spec = load_entry_by_id(entry_id, dataset_path=dataset_path, allow_dimension_flex=flex)
+            spec = load_entry_by_id(
+                entry_id,
+                dataset_path=dataset_path,
+                allow_dimension_flex=flex,
+                catalog=catalog,
+                open_sides=open_sides,
+            )
         else:
             plot_dim = str(payload.get("plot", "")).strip()
             rooms_txt = str(payload.get("rooms", "")).strip()
-            orientation = payload.get("orientation") or None
             title = str(payload.get("title", "")).strip() or None
             if not plot_dim or not rooms_txt:
                 return HTTPStatus.BAD_REQUEST, {
                     "ok": False,
-                    "error": "Both plot dimensions and room names are required.",
+                    "error": "Please enter both Plot Dimensions and Room Names (for example: plot '25x50' and rooms '2 bedrooms, kitchen, lobby, toilet, porch').",
                 }
             spec = build_spec_from_prompt(
                 plot_dimensions=plot_dim,
                 rooms_text=rooms_txt,
-                orientation=orientation,
+                open_sides=open_sides,
                 title=title,
                 spec_id="ui_plan",
+                catalog=catalog,
             )
 
-        pipeline = FloorPlanPipeline(timeout_seconds=12.0)
+        pipeline = FloorPlanPipeline(timeout_seconds=catalog.ui.timeout_seconds)
         result = pipeline.run(spec, show_tags=show_tags)
-        _LATEST_RESULTS["latest"] = result
+        plan_id = _store_plan_result(result)
 
         svg_str = result.svg_drawing.as_svg()
         rooms_table = [
@@ -71,7 +120,9 @@ def generate_plan_payload(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]
 
         return HTTPStatus.OK, {
             "ok": True,
+            "plan_id": plan_id,
             "spec_id": spec.id,
+            "open_sides": [s.value for s in spec.open_sides],
             "plot_label": f"{format_imperial(spec.width, compact=True)} × {format_imperial(spec.length, compact=True)}",
             "wall_count": len(result.artifacts.model.walls),
             "door_count": len(result.artifacts.model.doors),
@@ -79,6 +130,13 @@ def generate_plan_payload(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]
             "rooms": rooms_table,
             "warnings": result.warnings,
             "svg": svg_str,
+        }
+    except SolverError as exc:
+        return HTTPStatus.UNPROCESSABLE_ENTITY, {
+            "ok": False,
+            "error": str(exc),
+            "code": exc.code,
+            "suggestions": list(exc.suggestions),
         }
     except ValidationGateError as exc:
         return HTTPStatus.UNPROCESSABLE_ENTITY, {
@@ -90,12 +148,13 @@ def generate_plan_payload(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]
         return HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}
 
 
-def export_latest_bytes(fmt: str) -> tuple[bytes, str, str]:
-    """Serialize the latest generated floor plan into (bytes, mime_type, filename)."""
-    result = _LATEST_RESULTS.get("latest")
+def export_plan_bytes(plan_id: str | None, fmt: str) -> tuple[bytes, str, str]:
+    """Serialize a cached floor plan into (bytes, mime_type, filename)."""
+    result = _get_plan_result(plan_id)
     if result is None:
-        raise LookupError("No generated floor plan yet. Generate a plan first.")
+        raise LookupError("Floor plan not found or expired. Generate a plan first.")
 
+    catalog = RoomCatalog.from_file()
     fmt_low = fmt.lower()
     stem = result.spec.id or "floorplan"
     svg_str = result.svg_drawing.as_svg()
@@ -104,7 +163,11 @@ def export_latest_bytes(fmt: str) -> tuple[bytes, str, str]:
     if fmt_low == "svg":
         return svg_bytes, "image/svg+xml", f"{stem}.svg"
     if fmt_low == "png":
-        png_bytes = cairosvg.svg2png(bytestring=svg_bytes, background_color="white", scale=2.0)
+        png_bytes = cairosvg.svg2png(
+            bytestring=svg_bytes,
+            background_color=catalog.style.paper_color,
+            scale=catalog.style.png_scale,
+        )
         return png_bytes, "image/png", f"{stem}.png"
     if fmt_low == "pdf":
         pdf_bytes = cairosvg.svg2pdf(bytestring=svg_bytes)
@@ -113,12 +176,17 @@ def export_latest_bytes(fmt: str) -> tuple[bytes, str, str]:
         from io import StringIO
         from floorplan_gen.renderer_dxf import DXFRenderer
 
-        doc = DXFRenderer().build_document(result.artifacts)
+        doc = DXFRenderer().build_document(result.artifacts, symbols=result.symbols)
         buf = StringIO()
         doc.write(buf)
         return buf.getvalue().encode("utf-8"), "application/dxf", f"{stem}.dxf"
 
     raise ValueError(f"Unsupported format: {fmt}")
+
+
+def export_latest_bytes(fmt: str) -> tuple[bytes, str, str]:
+    """Backward-compatible helper exporting the most recently generated plan."""
+    return export_plan_bytes(None, fmt)
 
 
 _HTML_PAGE = """<!DOCTYPE html>
@@ -294,33 +362,17 @@ _HTML_PAGE = """<!DOCTYPE html>
   <div class="layout">
     <aside class="card">
       <label>Quick Presets</label>
-      <div class="chips">
-        <button class="chip" onclick="loadPromptPreset('25x50', '2 bedrooms, kitchen, drawing room, lobby, 2 toilets, store, ots, staircase, porch', 'north')">25×50 2BHK</button>
-        <button class="chip" onclick="loadPromptPreset('30x40', '2 bedrooms, kitchen, hall, 2 toilets, pooja, porch, staircase', 'east')">30×40 2BHK</button>
-        <button class="chip" onclick="loadPromptPreset('30x60', '3 bedrooms, kitchen, dining, drawing room, hall, 2 toilets, store, ots, porch, staircase', 'north')">30×60 3BHK</button>
-        <button class="chip" onclick="runDataset('378')">Ref #378</button>
-        <button class="chip" onclick="runDataset('477')">Ref #477</button>
-        <button class="chip" onclick="runDataset('511')">Ref #511</button>
-      </div>
+      <div id="presetChips" class="chips"></div>
 
       <label for="plotInput">Plot Dimensions (ft or WxL)</label>
       <input id="plotInput" type="text" value="25x50" placeholder="e.g. 25x50 or 30'-0&quot; x 40'-0&quot;" />
 
-      <div class="row">
-        <div>
-          <label for="oriInput">Orientation</label>
-          <select id="oriInput">
-            <option value="">None</option>
-            <option value="north" selected>North Facing</option>
-            <option value="south">South Facing</option>
-            <option value="east">East Facing</option>
-            <option value="west">West Facing</option>
-          </select>
-        </div>
-        <div>
-          <label for="titleInput">Plan Title (Optional)</label>
-          <input id="titleInput" type="text" placeholder="Auto from orientation" />
-        </div>
+      <label>Open Exterior Sides (Road / Setback Light)</label>
+      <div class="checks" id="openSidesGroup">
+        <label><input type="checkbox" name="openSide" value="front" checked /> Front</label>
+        <label><input type="checkbox" name="openSide" value="rear" /> Rear</label>
+        <label><input type="checkbox" name="openSide" value="left" /> Left</label>
+        <label><input type="checkbox" name="openSide" value="right" /> Right</label>
       </div>
 
       <label for="roomsInput">Room Names (comma-separated)</label>
@@ -369,7 +421,7 @@ _HTML_PAGE = """<!DOCTYPE html>
 
       <table id="roomTable" style="display:none;">
         <thead>
-          <tr><th>Room ID</th><th>Type</th><th>Category</th><th>Clear Size</th><th>Area (sq.ft)</th></tr>
+          <tr><th>Room ID</th><th>Type</th><th>Category</th><th>Zones</th><th>Clear Size</th><th>Area (sq.ft)</th></tr>
         </thead>
         <tbody></tbody>
       </table>
@@ -377,17 +429,57 @@ _HTML_PAGE = """<!DOCTYPE html>
   </div>
 
   <script>
+    let currentPlanId = null;
+
     function addRoom(name) {
       const el = document.getElementById('roomsInput');
       const cur = el.value.trim();
       el.value = cur ? cur + ', ' + name : name;
     }
 
-    function loadPromptPreset(plot, rooms, ori) {
+    function getSelectedOpenSides() {
+      return Array.from(document.querySelectorAll('input[name="openSide"]:checked')).map(el => el.value);
+    }
+
+    function setSelectedOpenSides(sides) {
+      const set = new Set(sides && sides.length ? sides : ['front']);
+      document.querySelectorAll('input[name="openSide"]').forEach(el => {
+        el.checked = set.has(el.value);
+      });
+    }
+
+    function loadPromptPreset(plot, rooms, openSides) {
       document.getElementById('plotInput').value = plot;
       document.getElementById('roomsInput').value = rooms;
-      document.getElementById('oriInput').value = ori || '';
+      setSelectedOpenSides(openSides);
       generatePrompt();
+    }
+
+    async function loadConfigPresets() {
+      const wrap = document.getElementById('presetChips');
+      try {
+        const res = await fetch('/api/config');
+        const cfg = await res.json();
+        wrap.innerHTML = '';
+        (cfg.prompt_presets || []).forEach(p => {
+          const btn = document.createElement('button');
+          btn.className = 'chip';
+          btn.textContent = p.label;
+          btn.onclick = () => loadPromptPreset(p.plot, p.rooms, p.open_sides || ['front']);
+          wrap.appendChild(btn);
+        });
+        if (cfg.dataset_available) {
+          (cfg.dataset_preset_ids || []).forEach(id => {
+            const btn = document.createElement('button');
+            btn.className = 'chip';
+            btn.textContent = 'Ref #' + id;
+            btn.onclick = () => runDataset(id);
+            wrap.appendChild(btn);
+          });
+        }
+      } catch (_err) {
+        // Non-fatal fallback: existing form defaults still work
+      }
     }
 
     async function runDataset(id) {
@@ -395,6 +487,7 @@ _HTML_PAGE = """<!DOCTYPE html>
         mode: 'dataset',
         dataset_id: id,
         flex: true,
+        open_sides: getSelectedOpenSides(),
         show_tags: document.getElementById('tagsCheck').checked,
       });
     }
@@ -404,8 +497,7 @@ _HTML_PAGE = """<!DOCTYPE html>
         mode: 'prompt',
         plot: document.getElementById('plotInput').value,
         rooms: document.getElementById('roomsInput').value,
-        orientation: document.getElementById('oriInput').value || null,
-        title: document.getElementById('titleInput').value,
+        open_sides: getSelectedOpenSides(),
         show_tags: document.getElementById('tagsCheck').checked,
       });
     }
@@ -428,11 +520,44 @@ _HTML_PAGE = """<!DOCTYPE html>
         if (!data.ok) {
           statusBox.className = 'notice error';
           statusBox.textContent = data.error || 'Generation failed.';
+          const actions = data.suggestions || [];
+          if (actions.length > 0) {
+            const bar = document.createElement('div');
+            bar.className = 'chips';
+            bar.style.marginTop = '8px';
+            if (actions.includes('add_ots')) {
+              const otsBtn = document.createElement('button');
+              otsBtn.className = 'chip';
+              otsBtn.textContent = '+ Add O.T.S. & Retry';
+              otsBtn.onclick = () => {
+                const el = document.getElementById('roomsInput');
+                if (!/\bots\b/i.test(el.value)) {
+                  addRoom('ots');
+                }
+                generatePrompt();
+              };
+              bar.appendChild(otsBtn);
+            }
+            if (actions.includes('enable_rear')) {
+              const rearBtn = document.createElement('button');
+              rearBtn.className = 'chip';
+              rearBtn.textContent = 'Check Rear Open & Retry';
+              rearBtn.onclick = () => {
+                const cb = document.querySelector('input[name="openSide"][value="rear"]');
+                if (cb) cb.checked = true;
+                generatePrompt();
+              };
+              bar.appendChild(rearBtn);
+            }
+            statusBox.appendChild(bar);
+          }
           return;
         }
+        currentPlanId = data.plan_id || null;
         document.getElementById('canvasWrap').innerHTML = data.svg;
+        const openLabel = (data.open_sides || []).join(', ');
         document.getElementById('metaSummary').innerHTML =
-          `<b>${data.plot_label}</b> · ${data.rooms.length} rooms · ${data.wall_count} walls · ${data.door_count} doors · ${data.window_count} windows`;
+          `<b>${data.plot_label}</b> (open: ${openLabel}) · ${data.rooms.length} rooms · ${data.wall_count} walls · ${data.door_count} doors · ${data.window_count} windows`;
 
         if (data.warnings && data.warnings.length > 0) {
           statusBox.className = 'notice warn';
@@ -441,7 +566,7 @@ _HTML_PAGE = """<!DOCTYPE html>
 
         const tbody = document.querySelector('#roomTable tbody');
         tbody.innerHTML = data.rooms.map(r =>
-          `<tr><td><code>${r.id}</code></td><td>${r.type}</td><td>${r.category}</td><td>${r.width} × ${r.length}</td><td>${r.sqft}</td></tr>`
+          `<tr><td><code>${r.id}</code></td><td>${r.type}</td><td>${r.category}</td><td>${(r.zones || []).join(', ')}</td><td>${r.width} × ${r.length}</td><td>${r.sqft}</td></tr>`
         ).join('');
         document.getElementById('roomTable').style.display = 'table';
       } catch (err) {
@@ -454,10 +579,17 @@ _HTML_PAGE = """<!DOCTYPE html>
     }
 
     function downloadFmt(fmt) {
-      window.location.href = '/api/export/' + fmt;
+      if (!currentPlanId) {
+        window.location.href = '/api/export/' + fmt;
+        return;
+      }
+      window.location.href = '/api/export/' + encodeURIComponent(currentPlanId) + '/' + fmt;
     }
 
-    window.addEventListener('DOMContentLoaded', () => { generatePrompt(); });
+    window.addEventListener('DOMContentLoaded', async () => {
+      await loadConfigPresets();
+      await generatePrompt();
+    });
   </script>
 </body>
 </html>
@@ -465,7 +597,7 @@ _HTML_PAGE = """<!DOCTYPE html>
 
 
 class FloorPlanRequestHandler(BaseHTTPRequestHandler):
-    """HTTP handler serving the testing UI and /api/generate + /api/export endpoints."""
+    """HTTP handler serving the testing UI and /api/config, /api/generate, /api/export endpoints."""
 
     def do_GET(self) -> None:
         if self.path == "/" or self.path == "/index.html":
@@ -477,10 +609,21 @@ class FloorPlanRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
+        if self.path == "/api/config":
+            self._send_json(HTTPStatus.OK, get_ui_config_payload())
+            return
+
         if self.path.startswith("/api/export/"):
-            fmt = self.path.split("/api/export/", 1)[1].strip()
+            tail = self.path.split("/api/export/", 1)[1].strip("/")
+            parts = [p for p in tail.split("/") if p]
             try:
-                content, mime, filename = export_latest_bytes(fmt)
+                if len(parts) == 2:
+                    plan_id, fmt = parts
+                elif len(parts) == 1:
+                    plan_id, fmt = None, parts[0]
+                else:
+                    raise ValueError(f"Invalid export path: {self.path}")
+                content, mime, filename = export_plan_bytes(plan_id, fmt)
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", mime)
                 self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
