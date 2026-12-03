@@ -315,6 +315,25 @@ class ArchitecturalRulesEngine:
                 else:
                     report.add_warning("VENTILATION_MISSING", msg, [room.id])
 
+        # 6. Warn if tight/impossible plot forced same-type restricted rooms to share a wall
+        non_adj_types = set(self.catalog.relationship_templates.non_adjacent_same_types)
+        for i in range(len(rooms_list)):
+            ra = rooms_list[i]
+            if ra.type not in non_adj_types:
+                continue
+            for j in range(i + 1, len(rooms_list)):
+                rb = rooms_list[j]
+                if rb.type != ra.type:
+                    continue
+                span = _shared_wall_span(ra, rb, layout.internal_wall_thickness)
+                if span > 0:
+                    report.add_warning(
+                        "SAME_TYPE_SHARED_WALL",
+                        f"'{ra.id}' and '{rb.id}' share a {format_imperial(span)} wall because the plot was too tight "
+                        f"to place them in separate areas (for example: use a slightly larger plot or add another room between them).",
+                        [ra.id, rb.id],
+                    )
+
         return report
 
 

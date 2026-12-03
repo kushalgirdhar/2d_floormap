@@ -214,9 +214,13 @@ class LayoutSolver:
         for rel in topology.relationships:
             rel_by_pair.setdefault(tuple(sorted((rel.source, rel.target))), []).append(rel)
 
+        non_adj_same_types = set(catalog.relationship_templates.non_adjacent_same_types)
+        req_by_id = {r.id: r for r in spec.rooms}
         room_ids = [r.id for r in spec.rooms]
         for i in range(len(room_ids)):
+            req_a = spec.rooms[i]
             for j in range(i + 1, len(room_ids)):
+                req_b = spec.rooms[j]
                 id_a, id_b = room_ids[i], room_ids[j]
                 pair_key = tuple(sorted((id_a, id_b)))
                 gap = 0 if pair_key in open_arch_pairs else int_t
@@ -269,6 +273,23 @@ class LayoutSolver:
                         model.Add(touch_ind == 1)
                     else:
                         objective_terms.append(touch_ind.Not() * weights.preferred_rel_penalty)
+
+                # Strongly prevent same-type pairs in non_adjacent_same_types from sharing any wall
+                if (
+                    req_a.type == req_b.type
+                    and req_a.type in non_adj_same_types
+                    and weights.same_type_touch_penalty > 0
+                ):
+                    same_touch = model.NewBoolVar(f"same_touch_{id_a}_{id_b}")
+                    self._forbid_shared_wall_unless_indicator(
+                        model=model,
+                        a=a,
+                        b=b,
+                        sep_gap=int_t + scfg.min_non_adjacent_gap_units,
+                        prefix=f"no_seq_{id_a}_{id_b}",
+                        allow_touch_ind=same_touch,
+                    )
+                    objective_terms.append(same_touch * weights.same_type_touch_penalty)
 
         # 3. Ventilation / Natural Light strictly on open_sides OR O.T.S./open provider
         open_set = set(spec.open_sides)
@@ -356,6 +377,49 @@ class LayoutSolver:
                 vent_ok = model.NewBoolVar(f"vent_ok_{req.id}")
                 model.AddBoolOr(touch_opts).OnlyEnforceIf(vent_ok)
                 objective_terms.append(vent_ok.Not() * weights.ventilation_miss_penalty)
+
+        # 3b. Config-driven shared wall partners (e.g., Toilet must share wall with a Bedroom if possible)
+        if weights.wall_partner_miss_penalty > 0:
+            for child_type, partner_type in catalog.relationship_templates.wall_partner_rules.items():
+                partners = [r for r in spec.rooms if r.type == partner_type]
+                if not partners:
+                    continue
+                for req in spec.rooms:
+                    if req.type != child_type:
+                        continue
+                    has_mandatory_partner = any(
+                        r.mandatory
+                        and (
+                            (r.source == req.id and req_by_id.get(r.target) and req_by_id[r.target].type == partner_type)
+                            or (r.target == req.id and req_by_id.get(r.source) and req_by_id[r.source].type == partner_type)
+                        )
+                        for r in topology.relationships
+                    )
+                    if has_mandatory_partner:
+                        continue
+                    rv = rvars[req.id]
+                    partner_touches: list[cp_model.IntVar] = []
+                    for p in partners:
+                        if p.id == req.id:
+                            continue
+                        pt = model.NewBoolVar(f"wp_{req.id}_{p.id}")
+                        pair_gap = 0 if tuple(sorted((req.id, p.id))) in open_arch_pairs else int_t
+                        self._add_touch_disjunction(
+                            model=model,
+                            a=rv,
+                            b=rvars[p.id],
+                            prefix=f"wp_{req.id}_{p.id}",
+                            gap=pair_gap,
+                            min_span=scfg.min_adjacency_overlap_units,
+                            plot_w=plot_w,
+                            plot_l=plot_l,
+                            indicator=pt,
+                        )
+                        partner_touches.append(pt)
+                    if partner_touches:
+                        any_partner = model.NewBoolVar(f"wp_any_{req.id}")
+                        model.AddBoolOr(partner_touches).OnlyEnforceIf(any_partner)
+                        objective_terms.append(any_partner.Not() * weights.wall_partner_miss_penalty)
 
         # 4. Zone-aligned anchoring + Center Hub + Flush Rectangular Outer Shell alignment
         flush_w = weights.flush_edge_reward
@@ -505,6 +569,38 @@ class LayoutSolver:
         model.Add(ov_x >= min_span).OnlyEnforceIf(tb)
 
         model.AddBoolOr([tl, tr, ta, tb]).OnlyEnforceIf(indicator)
+
+    @staticmethod
+    def _forbid_shared_wall_unless_indicator(
+        model: cp_model.CpModel,
+        a: _RoomVars,
+        b: _RoomVars,
+        sep_gap: int,
+        prefix: str,
+        allow_touch_ind: cp_model.IntVar,
+    ) -> None:
+        """Enforce >= sep_gap separation (or disjoint perpendicular spans) unless allow_touch_ind == 1."""
+        no_touch = allow_touch_ind.Not()
+
+        nv1 = model.NewBoolVar(f"{prefix}_nv1")
+        nv2 = model.NewBoolVar(f"{prefix}_nv2")
+        nv3 = model.NewBoolVar(f"{prefix}_nv3")
+        nv4 = model.NewBoolVar(f"{prefix}_nv4")
+        model.Add(a.x + a.w + sep_gap <= b.x).OnlyEnforceIf(nv1)
+        model.Add(b.x + b.w + sep_gap <= a.x).OnlyEnforceIf(nv2)
+        model.Add(a.y + a.l <= b.y).OnlyEnforceIf(nv3)
+        model.Add(b.y + b.l <= a.y).OnlyEnforceIf(nv4)
+        model.AddBoolOr([nv1, nv2, nv3, nv4]).OnlyEnforceIf(no_touch)
+
+        nh1 = model.NewBoolVar(f"{prefix}_nh1")
+        nh2 = model.NewBoolVar(f"{prefix}_nh2")
+        nh3 = model.NewBoolVar(f"{prefix}_nh3")
+        nh4 = model.NewBoolVar(f"{prefix}_nh4")
+        model.Add(a.y + a.l + sep_gap <= b.y).OnlyEnforceIf(nh1)
+        model.Add(b.y + b.l + sep_gap <= a.y).OnlyEnforceIf(nh2)
+        model.Add(a.x + a.w <= b.x).OnlyEnforceIf(nh3)
+        model.Add(b.x + b.w <= a.x).OnlyEnforceIf(nh4)
+        model.AddBoolOr([nh1, nh2, nh3, nh4]).OnlyEnforceIf(no_touch)
 
     def _diagnose_infeasibility(self, spec: PlotSpec, status_name: str) -> SolverError:
         """Translate raw CP-SAT failure into an actionable architectural explanation."""

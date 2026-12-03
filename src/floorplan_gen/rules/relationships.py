@@ -133,33 +133,68 @@ def infer_default_relationships(
     )
 
     # 3. Config-driven attachment rules for functional/leaf spaces
+    type_seen_count: dict[RoomType, int] = {}
+    used_parents_by_child_type: dict[RoomType, list[str]] = {}
+    used_partners_by_child_type: dict[RoomType, list[str]] = {}
+
     for req in rooms:
         if req.id in connected_spine:
             continue
 
         cfg = active_catalog.get(req.type)
         att_rule = tmpl.attachments.get(req.type)
+        occ_idx = type_seen_count.get(req.type, 0)
+        type_seen_count[req.type] = occ_idx + 1
+
+        partner_type = tmpl.wall_partner_rules.get(req.type)
+        partners = (
+            [r for r in ordered_candidates if r.type == partner_type and r.id != req.id]
+            if partner_type is not None
+            else []
+        )
 
         parent: RoomRequirement | None = None
         if req.attached_to and req.attached_to in by_id and req.attached_to != req.id:
             parent = by_id[req.attached_to]
+        elif occ_idx >= 1 and partners:
+            # Spread 2nd+ toilets/rooms into distinct bedrooms/partner rooms rather than crowding Lobby
+            used_p = used_partners_by_child_type.get(req.type, [])
+            parent = next((p for p in partners if p.id not in used_p), None)
+            if parent is None:
+                parent = partners[occ_idx % len(partners)]
+            used_partners_by_child_type.setdefault(req.type, []).append(parent.id)
         elif att_rule:
+            all_cands: list[RoomRequirement] = []
             for ptype in att_rule.parent_priority:
-                cand = next((r for r in ordered_candidates if r.type == ptype and r.id != req.id), None)
-                if cand:
-                    parent = cand
-                    break
+                for cand in ordered_candidates:
+                    if cand.type == ptype and cand.id != req.id and cand not in all_cands:
+                        all_cands.append(cand)
+            if occ_idx >= 1 and req.type in tmpl.non_adjacent_same_types and len(all_cands) > 1:
+                used_parents = used_parents_by_child_type.get(req.type, [])
+                parent = next((c for c in all_cands if c.id not in used_parents), None)
+                if parent is None:
+                    parent = all_cands[occ_idx % len(all_cands)]
+            elif all_cands:
+                parent = all_cands[0]
 
         if parent is None and cfg.requires_access and req.id != spine_anchor.id:
             parent = spine_anchor
 
         if parent is not None:
+            used_parents_by_child_type.setdefault(req.type, []).append(parent.id)
             rel_type = att_rule.relationship if att_rule else RelationshipType.DOOR_CONNECTION
             is_mand = att_rule.mandatory if att_rule else True
             # Dining-to-kitchen uses OPEN_ARCH_CONNECTION naturally when attached to dining
             if req.type == RoomType.KITCHEN and parent.type == RoomType.DINING_ROOM:
                 rel_type = RelationshipType.OPEN_ARCH_CONNECTION
             _add(parent.id, req.id, rel_type, mandatory=is_mand)
+
+            # Option A: common 1st toilet opens to Lobby/Hall while preferring to share a wall with a bedroom
+            if partners and parent.type != partner_type:
+                used_p = used_partners_by_child_type.get(req.type, [])
+                partner = next((p for p in partners if p.id not in used_p), partners[0])
+                used_partners_by_child_type.setdefault(req.type, []).append(partner.id)
+                _add(partner.id, req.id, RelationshipType.ADJACENCY, mandatory=False)
 
     # 4. Configured optional ventilation pairs (e.g. Toilet/Bath <-> O.T.S.)
     for src_type, dst_type in tmpl.ventilation_pairs:

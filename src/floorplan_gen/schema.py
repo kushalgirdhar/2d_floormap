@@ -118,6 +118,18 @@ class RelationshipTemplatesConfig(BaseModel):
     primary_hub_labels: list[str] = Field(
         default_factory=lambda: ["HALL", "LIVING ROOM", "FAMILY ROOM"]
     )
+    non_adjacent_same_types: list[RoomType] = Field(
+        default_factory=lambda: [
+            RoomType.TOILET,
+            RoomType.BATHROOM,
+            RoomType.PUJA,
+            RoomType.KITCHEN,
+            RoomType.STORE,
+        ]
+    )
+    wall_partner_rules: dict[RoomType, RoomType] = Field(
+        default_factory=lambda: {RoomType.TOILET: RoomType.BEDROOM}
+    )
     attachments: dict[RoomType, AttachmentRule] = Field(default_factory=dict)
     ventilation_pairs: list[tuple[RoomType, RoomType]] = Field(default_factory=list)
 
@@ -179,6 +191,8 @@ class SolverWeightsConfig(BaseModel):
     flush_edge_reward: int = 18
     ventilation_miss_penalty: int = 200
     center_hub_weight: int = 3
+    same_type_touch_penalty: int = 2000
+    wall_partner_miss_penalty: int = 900
 
 
 class SolverConfig(BaseModel):
@@ -191,6 +205,7 @@ class SolverConfig(BaseModel):
     snap_units: int = 6
     min_adjacency_overlap_units: int = 24
     min_ventilation_overlap_units: int = 24
+    min_non_adjacent_gap_units: int = 72
     staircase_max_width: int = 264
     staircase_max_length: int = 288
     front_open_room_types: list[RoomType] = Field(
