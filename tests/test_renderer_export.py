@@ -111,3 +111,33 @@ def test_narrow_staircase_uses_straight_flight():
     horizontal_treads = [p for p in prims if isinstance(p, LinePrimitive) and abs(p.y1 - p.y2) < 1e-6]
     assert len(horizontal_treads) >= 8
     assert all(p.x1 == 9.0 and p.x2 == 51.0 for p in horizontal_treads)
+
+
+def test_custom_config_wall_and_style_overrides():
+    import json
+    from floorplan_gen.input_parser import build_spec_from_prompt
+    from floorplan_gen.renderer_dxf import DXFRenderer
+    from floorplan_gen.rules import ArchitecturalRulesEngine, RoomCatalog
+    from floorplan_gen.rules.catalog import DEFAULT_RULES_PATH
+    from floorplan_gen.geometry import GeometryBuilder
+
+    raw = json.loads(DEFAULT_RULES_PATH.read_text(encoding="utf-8"))
+    raw["walls"]["external_wall_thickness"] = 12
+    raw["walls"]["internal_wall_thickness"] = 6
+    raw["walls"]["open_threshold_thickness"] = 4
+    raw["style"]["dxf_layer_colors"]["WALLS"] = 2
+    raw["style"]["stair_up_label"] = "GO UP"
+    catalog = RoomCatalog(raw)
+
+    spec = build_spec_from_prompt("25x40", "2 bedrooms, kitchen, lobby, toilet, verandah, staircase", catalog=catalog)
+    assert spec.external_wall_thickness == 12
+    assert spec.internal_wall_thickness == 6
+
+    result = FloorPlanPipeline(ArchitecturalRulesEngine(catalog=catalog)).run(spec)
+    open_thresh = [w for w in result.artifacts.model.walls if w.kind.value == "open_threshold"]
+    if open_thresh:
+        assert all(w.thickness == 4 for w in open_thresh)
+    assert any(getattr(p, "text", "") == "GO UP" for p in result.symbols.stairs)
+
+    dxf_doc = DXFRenderer(style=catalog.style).build_document(result.artifacts, result.symbols)
+    assert dxf_doc.layers.get("WALLS").dxf.color == 2

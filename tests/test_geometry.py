@@ -317,3 +317,72 @@ def test_l_shape_void_absorption_and_open_stair_threshold():
     ]
     assert len(stair_porch_walls) >= 2
     assert all(w.kind == WallKind.OPEN_THRESHOLD and w.is_dashed for w in stair_porch_walls)
+
+
+def test_zero_gap_open_stair_side_has_no_black_wall_or_corner_stub():
+    """Zero-gap Staircase<->Verandah edge emits only dashed OPEN_THRESHOLD and trims front wall flush."""
+    from shapely.geometry import Polygon, box as sbox
+    from floorplan_gen.units import units_to_inches
+
+    engine = ArchitecturalRulesEngine()
+    layout = SolvedLayout(
+        plot_width=feet_to_units(25),
+        plot_length=feet_to_units(30),
+        open_sides=[PlotSide.FRONT],
+        external_wall_thickness=18,
+        internal_wall_thickness=9,
+        rooms=[
+            SolvedRoom(
+                id="staircase",
+                type=RoomType.STAIRCASE,
+                category=RoomCategory.CIRCULATION,
+                label="STAIRCASE\n8'-0\"X10'-0\"",
+                x=18,
+                y=462,
+                width=192,
+                length=240,
+            ),
+            SolvedRoom(
+                id="verandah",
+                type=RoomType.VERANDAH,
+                category=RoomCategory.OPEN,
+                label="VERANDHA",
+                x=210,  # Zero-gap flush right edge of staircase (18 + 192 = 210)
+                y=462,
+                width=372,
+                length=258,  # Extends to front edge plot_l = 720
+            ),
+        ],
+        relationships=[
+            RelationshipRule(
+                source="verandah",
+                target="staircase",
+                relationship=RelationshipType.OPEN_ARCH_CONNECTION,
+                mandatory=True,
+            )
+        ],
+    )
+    artifacts = GeometryBuilder(engine).build(layout)
+
+    # 1. No solid internal wall along x=210 between staircase and verandah
+    solid_at_open_side = [
+        w
+        for w in artifacts.model.walls
+        if not w.is_dashed and w.orientation == "vertical" and w.x1 <= 219 and w.x2 >= 201 and w.y1 >= 462
+    ]
+    assert solid_at_open_side == []
+    assert any(
+        w.kind == WallKind.OPEN_THRESHOLD and w.is_dashed and set(w.room_ids) == {"staircase", "verandah"}
+        for w in artifacts.model.walls
+    )
+
+    # 2. Front external wall under staircase stops flush at x=210 (zero stub inside verandah)
+    front_stair_walls = [
+        w for w in artifacts.model.walls if w.kind == WallKind.EXTERNAL and w.exterior_side == PlotSide.FRONT
+    ]
+    assert all(w.x2 <= 210 for w in front_stair_walls)
+
+    ver_box = sbox(units_to_inches(210), units_to_inches(462), units_to_inches(582), units_to_inches(720))
+    for poly in artifacts.wall_solid_polygons:
+        sp = Polygon(poly.exterior, poly.interiors)
+        assert sp.intersection(ver_box).area < 1e-4
