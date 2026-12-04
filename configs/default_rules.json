@@ -7,7 +7,8 @@
   "walls": {
     "external_wall_thickness": 18,
     "internal_wall_thickness": 9,
-    "open_edge_thickness": 0
+    "open_edge_thickness": 0,
+    "open_threshold_thickness": 2
   },
   "openings": {
     "main_door_width": 84,
@@ -57,11 +58,16 @@
     "min_non_adjacent_gap_units": 144,
     "staircase_max_width": 264,
     "staircase_max_length": 288,
+    "trap_aspect_ratio_max": 4.0,
+    "min_aspect_ratio_floor": 2.0,
+    "void_shaping_max_passes": 4,
     "enable_void_shaping": true,
     "min_extension_width_units": 72,
     "shape_flexible_room_types": ["lobby", "living_room", "porch", "lawn", "verandah"],
+    "wing_host_priority_types": ["porch", "lobby", "living_room"],
     "open_stair_threshold_types": ["porch", "lobby", "living_room"],
     "front_open_room_types": ["porch", "verandah", "balcony", "lawn"],
+    "front_anchored_room_types": ["porch"],
     "expandable_room_types": ["lobby", "living_room", "drawing_room", "dining_room", "bedroom", "kitchen", "study", "porch", "verandah"],
     "secondary_expandable_room_types": ["toilet", "bathroom", "store", "puja", "utility", "wardrobe", "corridor"],
     "default_proportional_sizes": {
@@ -138,8 +144,26 @@
     "dim_tick_inches": 4.0,
     "stair_tread_units": 20,
     "narrow_stair_threshold_inches": 66.0,
+    "stair_up_label": "UP",
+    "stair_font_size": 7.0,
+    "tag_font_size": 6.5,
     "base_font_min": 5.5,
     "base_font_max": 11.5,
+    "title_font_min": 11.0,
+    "title_font_max": 18.0,
+    "footer_font_min": 8.5,
+    "footer_font_max": 13.0,
+    "area_footer_template": "AREA = {area_sqft:.0f} SQFT  ({floor})",
+    "dxf_layer_colors": {
+      "WALLS": 7,
+      "DOORS": 1,
+      "WINDOWS": 5,
+      "STAIRS": 7,
+      "DIMENSIONS": 3,
+      "LABELS": 7,
+      "EXTRAS": 8,
+      "SYMBOLS": 7
+    },
     "png_scale": 2.0,
     "show_main_gate": true,
     "main_gate_room_priority": ["porch", "verandah", "lawn", "drawing_room", "lobby", "living_room"],
@@ -504,6 +528,9 @@
       "balcony": {"parent_priority": ["bedroom", "living_room", "lobby", "drawing_room", "corridor"], "relationship": "DOOR_CONNECTION", "mandatory": true},
       "lawn": {"parent_priority": ["porch", "verandah", "drawing_room", "lobby", "living_room"], "relationship": "OPEN_ARCH_CONNECTION", "mandatory": false}
     },
+    "open_arch_child_parent_pairs": [
+      ["kitchen", "dining_room"]
+    ],
     "ventilation_pairs": [
       ["toilet", "ots"],
       ["bathroom", "ots"]
