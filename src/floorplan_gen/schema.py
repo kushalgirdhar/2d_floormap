@@ -84,6 +84,7 @@ class RoomRuleConfig(BaseModel):
     category: RoomCategory
     minimum_width: int = Field(gt=0)
     minimum_length: int = Field(gt=0)
+    max_dimension: int | None = Field(default=None, gt=0)
     preferred_aspect_ratio_max: float = Field(default=2.5, gt=1.0)
     requires_access: bool = True
     requires_natural_light: bool = False
@@ -183,13 +184,15 @@ class OpeningsConfig(BaseModel):
 class SolverWeightsConfig(BaseModel):
     rotation_penalty: int = 20
     flex_target_deviation: int = 4
-    auto_target_deviation: int = 5
+    auto_target_deviation: int = 2
     zone_miss_penalty: int = 400
     preferred_rel_penalty: int = 80
-    space_fill_reward: int = 1
+    space_fill_reward: int = 24
+    secondary_space_fill_reward: int = 20
+    ots_space_fill_reward: int = 6
     zone_anchor_weight: int = 2
     flush_edge_reward: int = 18
-    ventilation_miss_penalty: int = 200
+    ventilation_miss_penalty: int = 300
     center_hub_weight: int = 3
     same_type_touch_penalty: int = 2000
     wall_partner_miss_penalty: int = 900
@@ -205,14 +208,53 @@ class SolverConfig(BaseModel):
     snap_units: int = 6
     min_adjacency_overlap_units: int = 24
     min_ventilation_overlap_units: int = 24
-    min_non_adjacent_gap_units: int = 72
+    min_non_adjacent_gap_units: int = 144
     staircase_max_width: int = 264
     staircase_max_length: int = 288
+    enable_void_shaping: bool = True
+    min_extension_width_units: int = 72
+    shape_flexible_room_types: list[RoomType] = Field(
+        default_factory=lambda: [
+            RoomType.LOBBY,
+            RoomType.LIVING_ROOM,
+            RoomType.PORCH,
+            RoomType.LAWN,
+            RoomType.VERANDAH,
+        ]
+    )
+    open_stair_threshold_types: list[RoomType] = Field(
+        default_factory=lambda: [
+            RoomType.PORCH,
+            RoomType.LOBBY,
+            RoomType.LIVING_ROOM,
+        ]
+    )
     front_open_room_types: list[RoomType] = Field(
         default_factory=lambda: [RoomType.PORCH, RoomType.VERANDAH, RoomType.BALCONY, RoomType.LAWN]
     )
     expandable_room_types: list[RoomType] = Field(
-        default_factory=lambda: [RoomType.LOBBY, RoomType.LIVING_ROOM, RoomType.BEDROOM, RoomType.PORCH]
+        default_factory=lambda: [
+            RoomType.LOBBY,
+            RoomType.LIVING_ROOM,
+            RoomType.DRAWING_ROOM,
+            RoomType.DINING_ROOM,
+            RoomType.BEDROOM,
+            RoomType.KITCHEN,
+            RoomType.STUDY,
+            RoomType.PORCH,
+            RoomType.VERANDAH,
+        ]
+    )
+    secondary_expandable_room_types: list[RoomType] = Field(
+        default_factory=lambda: [
+            RoomType.TOILET,
+            RoomType.BATHROOM,
+            RoomType.STORE,
+            RoomType.PUJA,
+            RoomType.UTILITY,
+            RoomType.WARDROBE,
+            RoomType.CORRIDOR,
+        ]
     )
     default_proportional_sizes: dict[RoomType, tuple[int, int]] = Field(default_factory=dict)
     weights: SolverWeightsConfig = Field(default_factory=SolverWeightsConfig)
@@ -349,6 +391,28 @@ class PlotSpec(BaseModel):
         return self
 
 
+class RoomRect(BaseModel):
+    """Axis-aligned clear-internal sub-rectangle in half-inch integer units."""
+
+    x: int = Field(ge=0)
+    y: int = Field(ge=0)
+    width: int = Field(gt=0)
+    length: int = Field(gt=0)
+
+    @field_validator("x", "y", "width", "length", mode="before")
+    @classmethod
+    def _check_int_rect_coords(cls, v: Any, info) -> int:
+        return _require_int(v, info.field_name)
+
+    @property
+    def x2(self) -> int:
+        return self.x + self.width
+
+    @property
+    def y2(self) -> int:
+        return self.y + self.length
+
+
 class SolvedRoom(BaseModel):
     """Authoritative clear-internal room placement in half-inch integer units."""
 
@@ -360,6 +424,7 @@ class SolvedRoom(BaseModel):
     y: int = Field(ge=0)
     width: int = Field(gt=0)
     length: int = Field(gt=0)
+    rects: list[RoomRect] = Field(default_factory=list)
     dimension_type: Literal["clear_internal"] = "clear_internal"
     zones: list[ZoneName] = Field(default_factory=list)
     wall_ids: list[str] = Field(default_factory=list)
@@ -378,6 +443,11 @@ class SolvedRoom(BaseModel):
     @property
     def y2(self) -> int:
         return self.y + self.length
+
+    @property
+    def all_rects(self) -> list[RoomRect]:
+        """Return all polygon component rectangles (defaults to primary core rect)."""
+        return self.rects if self.rects else [RoomRect(x=self.x, y=self.y, width=self.width, length=self.length)]
 
 
 class WallSegment(BaseModel):

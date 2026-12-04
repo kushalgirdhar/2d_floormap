@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from shapely.geometry import box
+from shapely.ops import unary_union
 
 from floorplan_gen.rules.engine import ArchitecturalRulesEngine
 from floorplan_gen.schema import (
@@ -54,11 +55,16 @@ def validate_geometry_gate(
     # 1. Room polygon validity, non-overlap, and plot containment
     room_polys = []
     for room in layout.rooms:
-        poly = box(
-            units_to_inches(room.x),
-            units_to_inches(room.y),
-            units_to_inches(room.x2),
-            units_to_inches(room.y2),
+        poly = unary_union(
+            [
+                box(
+                    units_to_inches(rc.x),
+                    units_to_inches(rc.y),
+                    units_to_inches(rc.x2),
+                    units_to_inches(rc.y2),
+                )
+                for rc in room.all_rects
+            ]
         )
         if not poly.is_valid or poly.is_empty:
             report.add_error(

@@ -1,0 +1,473 @@
+"""Universal Post-Solve Void Absorption & Sliver Flattening.
+
+Turns trapped leftover space into clean floor area without hardcoding:
+- Pass 1: Narrow slivers (< min_extension_width_units) flatten/widen adjacent
+  rectangular rooms so walls stay straight rather than forming skinny zig-zags.
+- Pass 2: Usable pockets (>= min_extension_width_units) adjacent to allowed
+  shape-flexible spaces (Hall, Lobby, Living Room, Porch, Lawn, Verandah)
+  are absorbed as L-shaped/stepped wings in SolvedRoom.rects, while preserving
+  SolvedRoom.(x, y, width, length) as the labeled main core rectangle.
+- Pass 3: Any remaining full-edge rectangular gap between non-flexible rooms is
+  mopped up cleanly when room proportions and rules allow.
+"""
+
+from __future__ import annotations
+
+from shapely.geometry import box
+from shapely.ops import unary_union
+
+from floorplan_gen.rules.engine import ArchitecturalRulesEngine, _shared_wall_span
+from floorplan_gen.schema import PlotSpec, RoomRect, RoomRequirement, RoomType, SolvedLayout, SolvedRoom
+from floorplan_gen.units import format_dimension_pair
+
+
+def shape_layout_voids(
+    spec: PlotSpec,
+    layout: SolvedLayout,
+    rules_engine: ArchitecturalRulesEngine,
+) -> SolvedLayout:
+    """Apply sliver flattening and L-shape void absorption cleanly onto `layout`."""
+    scfg = rules_engine.catalog.solver_config
+    if not scfg.enable_void_shaping or not layout.rooms:
+        return layout
+
+    req_by_id = {r.id: r for r in spec.rooms}
+    for room in layout.rooms:
+        if not room.rects:
+            room.rects = [RoomRect(x=room.x, y=room.y, width=room.width, length=room.length)]
+
+    # Pass 1: Flatten narrow slivers (< min_extension_width_units) cleanly
+    _widen_rooms_flat(
+        layout=layout,
+        req_by_id=req_by_id,
+        rules_engine=rules_engine,
+        max_expand_step=max(1, scfg.min_extension_width_units - 1),
+    )
+
+    # Pass 2: Absorb usable leftover pockets (>= min_extension_width_units) into L-shape wings
+    _absorb_voids_into_wings(
+        layout=layout,
+        rules_engine=rules_engine,
+    )
+
+    # Pass 3: Rectangular edge mop-up for any remaining unclaimed pockets adjacent to full walls
+    _widen_rooms_flat(
+        layout=layout,
+        req_by_id=req_by_id,
+        rules_engine=rules_engine,
+        max_expand_step=None,
+    )
+
+    return layout
+
+
+def _update_core_rect_and_label(room: SolvedRoom, rect: RoomRect) -> None:
+    """Keep primary core rect and room.x/y/width/length/label synchronized."""
+    old_prefix = room.label.split("\n", 1)[0] if "\n" in room.label else room.label
+    room.x = rect.x
+    room.y = rect.y
+    room.width = rect.width
+    room.length = rect.length
+    if room.rects:
+        room.rects[0] = rect
+    else:
+        room.rects = [rect]
+    room.label = f"{old_prefix}\n{format_dimension_pair(rect.width, rect.length)}"
+
+
+def _can_flex_core(req: RoomRequirement | None) -> bool:
+    """True when solver/post-pass may grow room's core rectangle outward."""
+    if req is None:
+        return False
+    if req.allow_dimension_flex:
+        return True
+    return req.target_width is None and req.target_length is None
+
+
+def _within_room_size_limits(
+    room: SolvedRoom,
+    req: RoomRequirement | None,
+    cand_w: int,
+    cand_l: int,
+    rules_engine: ArchitecturalRulesEngine,
+    allow_trap_relax: bool = False,
+) -> bool:
+    """Verify candidate core rectangle respects catalog max_dimension & aspect bounds."""
+    min_w, min_l, cfg = rules_engine.effective_room_bounds(req) if req else (
+        rules_engine.catalog.get(room.type).minimum_width,
+        rules_engine.catalog.get(room.type).minimum_length,
+        rules_engine.catalog.get(room.type),
+    )
+    scfg = rules_engine.catalog.solver_config
+    if room.type == RoomType.STAIRCASE and (req is None or req.target_width is None):
+        if cand_w > scfg.staircase_max_width or cand_l > scfg.staircase_max_length:
+            return False
+    if not allow_trap_relax:
+        if cfg.max_dimension is not None and (req is None or (req.target_width is None and req.target_length is None)):
+            cap = max(cfg.max_dimension, min_w, min_l)
+            if cand_w > cap or cand_l > cap:
+                return False
+    ar_cap = 4.0 if allow_trap_relax else max(2.0, cfg.preferred_aspect_ratio_max)
+    old_ratio = max(room.width / max(1, room.length), room.length / max(1, room.width))
+    new_ratio = max(cand_w / max(1, cand_l), cand_l / max(1, cand_w))
+    if new_ratio > max(ar_cap, old_ratio):
+        return False
+    return True
+
+
+def _violates_same_type_gap(
+    room: SolvedRoom,
+    cand_rect: RoomRect,
+    layout: SolvedLayout,
+    rules_engine: ArchitecturalRulesEngine,
+) -> bool:
+    """Prevent expanding a wet/restricted room closer than min_non_adjacent_gap_units to same type."""
+    scfg = rules_engine.catalog.solver_config
+    non_adj = set(rules_engine.catalog.relationship_templates.non_adjacent_same_types)
+    if room.type not in non_adj:
+        return False
+    min_sep = layout.internal_wall_thickness + scfg.min_non_adjacent_gap_units
+    probe = room.model_copy(
+        update={"x": cand_rect.x, "y": cand_rect.y, "width": cand_rect.width, "length": cand_rect.length, "rects": [cand_rect]}
+    )
+    for other in layout.rooms:
+        if other.id == room.id or other.type != room.type:
+            continue
+        for orc in other.all_rects:
+            if _shared_wall_span(probe, other, layout.internal_wall_thickness) > 0:
+                return True
+            y_ov = min(cand_rect.y2, orc.y2) - max(cand_rect.y, orc.y)
+            x_ov = min(cand_rect.x2, orc.x2) - max(cand_rect.x, orc.x)
+            if y_ov > 0:
+                x_gap = max(orc.x - cand_rect.x2, cand_rect.x - orc.x2)
+                if x_gap < min_sep:
+                    return True
+            if x_ov > 0:
+                y_gap = max(orc.y - cand_rect.y2, cand_rect.y - orc.y2)
+                if y_gap < min_sep:
+                    return True
+    return False
+
+
+def _widen_rooms_flat(
+    layout: SolvedLayout,
+    req_by_id: dict[str, RoomRequirement],
+    rules_engine: ArchitecturalRulesEngine,
+    max_expand_step: int | None,
+) -> None:
+    """Expand room core rectangles along clear outer sides to remove flat slivers/gaps."""
+    ext_t = layout.external_wall_thickness
+    int_t = layout.internal_wall_thickness
+    plot_w = layout.plot_width
+    plot_l = layout.plot_length
+    scfg = rules_engine.catalog.solver_config
+    front_open_types = set(scfg.front_open_room_types)
+
+    # Order: hubs & open bays first, then habitable rooms, then secondary & OTS
+    def _priority(room: SolvedRoom) -> tuple[int, int]:
+        if room.type in scfg.shape_flexible_room_types:
+            tier = 0
+        elif room.type in scfg.expandable_room_types:
+            tier = 1
+        elif room.type in scfg.secondary_expandable_room_types:
+            tier = 2
+        else:
+            tier = 3
+        return (tier, -(room.width * room.length))
+
+    rooms_ordered = sorted(layout.rooms, key=_priority)
+
+    changed = True
+    iters = 0
+    while changed and iters < 4:
+        changed = False
+        iters += 1
+        for room in rooms_ordered:
+            req = req_by_id.get(room.id)
+            if not _can_flex_core(req):
+                continue
+            # Only widen core directly if it still consists of a single core rect
+            if len(room.all_rects) != 1:
+                continue
+
+            all_other_rects = [
+                orc
+                for other in layout.rooms
+                if other.id != room.id
+                for orc in other.all_rects
+            ]
+            max_y_plot = plot_l if (room.type in front_open_types and room.y2 == plot_l) else (plot_l - ext_t)
+
+            # Check each of the 4 directions for maximum obstacle-free flat slide
+            for side in ("right", "left", "bottom", "top"):
+                rc = room.all_rects[0]
+                if side == "right":
+                    limit = plot_w - ext_t
+                    for orc in all_other_rects:
+                        if orc.y < rc.y2 + int_t and orc.y2 > rc.y - int_t and orc.x >= rc.x2:
+                            limit = min(limit, orc.x - int_t)
+                    delta = limit - rc.x2
+                    if delta <= 0:
+                        continue
+                    if max_expand_step is not None and delta > max_expand_step:
+                        continue
+                    cand = RoomRect(x=rc.x, y=rc.y, width=rc.width + delta, length=rc.length)
+                elif side == "left":
+                    limit = ext_t
+                    for orc in all_other_rects:
+                        if orc.y < rc.y2 + int_t and orc.y2 > rc.y - int_t and orc.x2 <= rc.x:
+                            limit = max(limit, orc.x2 + int_t)
+                    delta = rc.x - limit
+                    if delta <= 0:
+                        continue
+                    if max_expand_step is not None and delta > max_expand_step:
+                        continue
+                    cand = RoomRect(x=limit, y=rc.y, width=rc.width + delta, length=rc.length)
+                elif side == "bottom":
+                    limit = max_y_plot
+                    for orc in all_other_rects:
+                        if orc.x < rc.x2 + int_t and orc.x2 > rc.x - int_t and orc.y >= rc.y2:
+                            limit = min(limit, orc.y - int_t)
+                    delta = limit - rc.y2
+                    if delta <= 0:
+                        continue
+                    if max_expand_step is not None and delta > max_expand_step:
+                        continue
+                    cand = RoomRect(x=rc.x, y=rc.y, width=rc.width, length=rc.length + delta)
+                else:  # top
+                    limit = ext_t
+                    for orc in all_other_rects:
+                        if orc.x < rc.x2 + int_t and orc.x2 > rc.x - int_t and orc.y2 <= rc.y:
+                            limit = max(limit, orc.y2 + int_t)
+                    delta = rc.y - limit
+                    if delta <= 0:
+                        continue
+                    if max_expand_step is not None and delta > max_expand_step:
+                        continue
+                    cand = RoomRect(x=rc.x, y=limit, width=rc.width, length=rc.length + delta)
+
+                # For non-sliver Pass 3, do not swallow spaces >= min_ext that border a shape_flexible room
+                if max_expand_step is None and room.type not in scfg.shape_flexible_room_types and delta >= scfg.min_extension_width_units:
+                    if _void_touches_flexible_room(cand, rc, side, int_t, layout, set(scfg.shape_flexible_room_types)):
+                        continue
+
+                if not _within_room_size_limits(
+                    room,
+                    req,
+                    cand.width,
+                    cand.length,
+                    rules_engine,
+                    allow_trap_relax=(max_expand_step is None),
+                ):
+                    continue
+                if _violates_same_type_gap(room, cand, layout, rules_engine):
+                    continue
+                _update_core_rect_and_label(room, cand)
+                changed = True
+
+
+def _void_touches_flexible_room(
+    cand: RoomRect,
+    old_rc: RoomRect,
+    side: str,
+    int_t: int,
+    layout: SolvedLayout,
+    flex_types: set[RoomType],
+) -> bool:
+    """True if the newly claimed slab touches an L-shape-eligible room across int_t."""
+    if side == "right":
+        slab = RoomRect(x=old_rc.x2 + int_t, y=old_rc.y, width=max(1, cand.x2 - old_rc.x2 - int_t), length=old_rc.length)
+    elif side == "left":
+        slab = RoomRect(x=cand.x, y=old_rc.y, width=max(1, old_rc.x - cand.x - int_t), length=old_rc.length)
+    elif side == "bottom":
+        slab = RoomRect(x=old_rc.x, y=old_rc.y2 + int_t, width=old_rc.width, length=max(1, cand.y2 - old_rc.y2 - int_t))
+    else:
+        slab = RoomRect(x=old_rc.x, y=cand.y, width=old_rc.width, length=max(1, old_rc.y - cand.y - int_t))
+
+    for other in layout.rooms:
+        if other.type not in flex_types:
+            continue
+        for orc in other.all_rects:
+            x_ov = min(slab.x2, orc.x2) - max(slab.x, orc.x)
+            y_ov = min(slab.y2, orc.y2) - max(slab.y, orc.y)
+            if (orc.x2 + int_t == slab.x or slab.x2 + int_t == orc.x) and y_ov > 0:
+                return True
+            if (orc.y2 + int_t == slab.y or slab.y2 + int_t == orc.y) and x_ov > 0:
+                return True
+    return False
+
+
+def _decompose_polygon_to_rects(poly) -> list[RoomRect]:
+    """Decompose an orthogonal Shapely polygon cleanly into disjoint maximal integer RoomRects."""
+    if poly.is_empty or poly.area < 1.0:
+        return []
+    geoms = list(poly.geoms) if hasattr(poly, "geoms") else [poly]
+    out: list[RoomRect] = []
+    for g in geoms:
+        if g.is_empty or g.area < 1.0:
+            continue
+        xs_set: set[int] = set()
+        ys_set: set[int] = set()
+        for ring in [g.exterior, *g.interiors]:
+            for px, py in ring.coords:
+                xs_set.add(int(round(px)))
+                ys_set.add(int(round(py)))
+        xs = sorted(xs_set)
+        ys = sorted(ys_set)
+        if len(xs) < 2 or len(ys) < 2:
+            continue
+        nx, ny = len(xs) - 1, len(ys) - 1
+        active = [[False] * ny for _ in range(nx)]
+        for i in range(nx):
+            cx = 0.5 * (xs[i] + xs[i + 1])
+            for j in range(ny):
+                cy = 0.5 * (ys[j] + ys[j + 1])
+                if g.contains(box(cx - 0.1, cy - 0.1, cx + 0.1, cy + 0.1)):
+                    active[i][j] = True
+
+        while True:
+            best_area = 0
+            best_box: tuple[int, int, int, int] | None = None
+            for i0 in range(nx):
+                for j0 in range(ny):
+                    if not active[i0][j0]:
+                        continue
+                    max_j = ny
+                    for i1 in range(i0, nx):
+                        if not active[i1][j0]:
+                            break
+                        j1 = j0
+                        while j1 < max_j and active[i1][j1]:
+                            j1 += 1
+                        max_j = min(max_j, j1)
+                        area = (xs[i1 + 1] - xs[i0]) * (ys[max_j] - ys[j0])
+                        if area > best_area:
+                            best_area = area
+                            best_box = (i0, j0, i1 + 1, max_j)
+            if best_box is None:
+                break
+            i0, j0, i1, j1 = best_box
+            for ii in range(i0, i1):
+                for jj in range(j0, j1):
+                    active[ii][jj] = False
+            out.append(
+                RoomRect(
+                    x=xs[i0],
+                    y=ys[j0],
+                    width=xs[i1] - xs[i0],
+                    length=ys[j1] - ys[j0],
+                )
+            )
+    return out
+
+
+def _absorb_voids_into_wings(
+    layout: SolvedLayout,
+    rules_engine: ArchitecturalRulesEngine,
+) -> None:
+    """Attach usable leftover interior pockets (>= min_ext) as L/stepped wings on flexible spaces."""
+    ext_t = layout.external_wall_thickness
+    int_t = layout.internal_wall_thickness
+    plot_w = layout.plot_width
+    plot_l = layout.plot_length
+    scfg = rules_engine.catalog.solver_config
+    flex_types = set(scfg.shape_flexible_room_types)
+    min_ext = scfg.min_extension_width_units
+
+    if not flex_types:
+        return
+
+    interior_poly = box(ext_t, ext_t, plot_w - ext_t, plot_l - ext_t)
+
+    # Iterate until no more adjacent void blocks can attach to a shape_flexible room
+    for _pass in range(4):
+        padded = [
+            box(rc.x - int_t, rc.y - int_t, rc.x2 + int_t, rc.y2 + int_t)
+            for r in layout.rooms
+            for rc in r.all_rects
+        ]
+        if not padded:
+            break
+        leftover = interior_poly.difference(unary_union(padded))
+        void_rects = [
+            vr
+            for vr in _decompose_polygon_to_rects(leftover)
+            if vr.width >= min_ext and vr.length >= min_ext
+        ]
+        if not void_rects:
+            break
+
+        # Largest usable pockets first
+        void_rects.sort(key=lambda v: -(v.width * v.length))
+        attached_any = False
+
+        for vr in void_rects:
+            best_candidate: tuple[tuple[int, int, int], SolvedRoom, list[RoomRect]] | None = None
+            for room in layout.rooms:
+                if room.type not in flex_types:
+                    continue
+                for hrc in room.all_rects:
+                    new_rects = _try_bridge_rect(hrc, vr, int_t, min_ext, layout, room.id)
+                    if new_rects is None:
+                        continue
+                    # Score: prefer full-edge flush match, larger bridge span, hub/porch priority
+                    span = max(
+                        min(hrc.y2, vr.y2) - max(hrc.y, vr.y)
+                        if (hrc.x2 + int_t == vr.x or vr.x2 + int_t == hrc.x)
+                        else 0,
+                        min(hrc.x2, vr.x2) - max(hrc.x, vr.x)
+                        if (hrc.y2 + int_t == vr.y or vr.y2 + int_t == hrc.y)
+                        else 0,
+                    )
+                    full_flush = 1 if (span == vr.length or span == vr.width) else 0
+                    hub_pref = 2 if room.type in {RoomType.LOBBY, RoomType.LIVING_ROOM, RoomType.PORCH} else 1
+                    score = (full_flush, hub_pref, span)
+                    if best_candidate is None or score > best_candidate[0]:
+                        best_candidate = (score, room, new_rects)
+
+            if best_candidate is not None:
+                _, host_room, add_rects = best_candidate
+                host_room.rects = [*host_room.all_rects, *add_rects]
+                attached_any = True
+                break
+
+        if not attached_any:
+            break
+
+
+def _try_bridge_rect(
+    host_rc: RoomRect,
+    void_rc: RoomRect,
+    int_t: int,
+    min_ext: int,
+    layout: SolvedLayout,
+    host_id: str,
+) -> list[RoomRect] | None:
+    """Return bridge + void RoomRects if host_rc cleanly touches void_rc across int_t."""
+    bridge: RoomRect | None = None
+    if host_rc.x2 + int_t == void_rc.x or void_rc.x2 + int_t == host_rc.x:
+        oy1 = max(host_rc.y, void_rc.y)
+        oy2 = min(host_rc.y2, void_rc.y2)
+        if oy2 - oy1 >= min_ext:
+            bx = host_rc.x2 if host_rc.x2 + int_t == void_rc.x else void_rc.x2
+            bridge = RoomRect(x=bx, y=oy1, width=int_t, length=oy2 - oy1)
+    elif host_rc.y2 + int_t == void_rc.y or void_rc.y2 + int_t == host_rc.y:
+        ox1 = max(host_rc.x, void_rc.x)
+        ox2 = min(host_rc.x2, void_rc.x2)
+        if ox2 - ox1 >= min_ext:
+            by = host_rc.y2 if host_rc.y2 + int_t == void_rc.y else void_rc.y2
+            bridge = RoomRect(x=ox1, y=by, width=ox2 - ox1, length=int_t)
+
+    if bridge is None:
+        return None
+
+    # Verify the bridge strip never touches or overlaps another room's clear interior
+    b_box = box(bridge.x, bridge.y, bridge.x2, bridge.y2)
+    for other in layout.rooms:
+        if other.id == host_id:
+            continue
+        for orc in other.all_rects:
+            if b_box.intersects(box(orc.x, orc.y, orc.x2, orc.y2)):
+                return None
+
+    return [bridge, void_rc]

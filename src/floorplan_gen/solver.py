@@ -24,8 +24,9 @@ from floorplan_gen.schema import (
     StaircaseSpec,
     ZoneName,
 )
+from floorplan_gen.shaping import shape_layout_voids
 from floorplan_gen.topology import TopologyPlan
-from floorplan_gen.units import format_dimension_pair, format_imperial, units_to_sqft
+from floorplan_gen.units import UNITS_PER_FOOT, format_dimension_pair, format_imperial, units_to_sqft
 
 
 class SolverError(RuntimeError):
@@ -80,7 +81,9 @@ class LayoutSolver:
         weights = scfg.weights
         front_open_types = set(scfg.front_open_room_types)
         expandable_types = set(scfg.expandable_room_types)
+        secondary_expandable_types = set(scfg.secondary_expandable_room_types)
         prop_sizes = scfg.default_proportional_sizes
+        sqft_divisor = UNITS_PER_FOOT * UNITS_PER_FOOT
 
         rvars: dict[str, _RoomVars] = {}
         objective_terms: list[cp_model.LinearExpr] = []
@@ -144,6 +147,10 @@ class LayoutSolver:
                     if req.type == RoomType.STAIRCASE and req.target_length is None
                     else (plot_l - ext_t)
                 )
+                if cfg.max_dimension is not None and req.target_width is None and req.target_length is None:
+                    cap = max(cfg.max_dimension, min_w, min_l)
+                    max_w_bound = min(max_w_bound, cap)
+                    max_l_bound = min(max_l_bound, cap)
                 w = model.NewIntVar(low_dim, max_w_bound, f"w_{req.id}")
                 l = model.NewIntVar(low_dim, max_l_bound, f"l_{req.id}")
 
@@ -177,8 +184,26 @@ class LayoutSolver:
                     model.AddAbsEquality(dl, l - auto_l)
                     objective_terms.append(dw * weights.auto_target_deviation)
                     objective_terms.append(dl * weights.auto_target_deviation)
-                    if req.type in expandable_types:
-                        objective_terms.append(-(w + l) * weights.space_fill_reward)
+                    fill_weight = (
+                        weights.space_fill_reward
+                        if req.type in expandable_types
+                        else (
+                            weights.secondary_space_fill_reward
+                            if req.type in secondary_expandable_types
+                            else (
+                                weights.ots_space_fill_reward
+                                if cfg.is_open_to_sky
+                                else 0
+                            )
+                        )
+                    )
+                    if fill_weight > 0:
+                        area_raw = model.NewIntVar(0, max_w_bound * max_l_bound, f"ar_{req.id}")
+                        max_sqft = (max_w_bound * max_l_bound) // sqft_divisor + 1
+                        sqft_var = model.NewIntVar(0, max_sqft, f"sf_{req.id}")
+                        model.AddMultiplicationEquality(area_raw, [w, l])
+                        model.AddDivisionEquality(sqft_var, area_raw, sqft_divisor)
+                        objective_terms.append(-sqft_var * fill_weight)
 
             model.Add(x + w <= x_max)
             model.Add(y + l <= y_max)
@@ -457,7 +482,7 @@ class LayoutSolver:
                 objective_terms.append(at_l.Not() * flush_w)
                 objective_terms.append(at_r.Not() * flush_w)
 
-                if ZoneName.REAR in pref_zones and ZoneName.CENTRAL not in pref_zones:
+                if ZoneName.REAR in pref_zones:
                     at_t = model.NewBoolVar(f"fl_t_{req.id}")
                     model.Add(rv.y == ext_t).OnlyEnforceIf(at_t)
                     objective_terms.append(at_t.Not() * flush_w)
@@ -508,7 +533,7 @@ class LayoutSolver:
             if req.type == RoomType.STAIRCASE:
                 staircases.append(StaircaseSpec(room_id=req.id, tread_units=tread_units))
 
-        return SolvedLayout(
+        layout = SolvedLayout(
             plot_width=plot_w,
             plot_length=plot_l,
             external_wall_thickness=ext_t,
@@ -521,6 +546,7 @@ class LayoutSolver:
             staircases=staircases,
             metadata={"solver_status": solver.StatusName(status)},
         )
+        return shape_layout_voids(spec, layout, self.rules_engine)
 
     @staticmethod
     def _add_touch_disjunction(

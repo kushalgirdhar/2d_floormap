@@ -1,15 +1,15 @@
 """Shapely-based Wall, Junction, Door, and Window Geometry Generator.
 
-Converts an integer SolvedLayout into an authoritative GeometryModel without
-modifying room dimensions, mutating the input layout, or silently dropping
-mandatory openings.
+Converts an integer SolvedLayout (including L-shaped/stepped multi-rect rooms)
+into an authoritative GeometryModel without mutating room dimensions or
+silently dropping mandatory openings.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-from shapely.geometry import box
+from shapely.geometry import Point, box
 from shapely.ops import unary_union
 
 from floorplan_gen.rules.engine import ArchitecturalRulesEngine
@@ -43,6 +43,66 @@ class GeometryArtifacts:
     room_polygons: dict[str, list[tuple[float, float]]]
 
 
+@dataclass(frozen=True)
+class _BoundarySeg:
+    """Single oriented boundary segment of a room polygon in half-inch units."""
+
+    side: str  # "left", "right", "top", "bottom"
+    fixed: int
+    start: int
+    end: int
+
+    @property
+    def orientation(self) -> str:
+        return "vertical" if self.side in {"left", "right"} else "horizontal"
+
+
+def _room_union_polygon(room: SolvedRoom):
+    """Return Shapely union of all integer clear-internal rectangles of a room."""
+    return unary_union([box(rc.x, rc.y, rc.x2, rc.y2) for rc in room.all_rects])
+
+
+def _extract_room_boundary_segments(room: SolvedRoom, poly) -> list[_BoundarySeg]:
+    """Extract merged orthogonal outer/hole boundary segments tagged by inward normal."""
+    raw: list[_BoundarySeg] = []
+    geoms = list(poly.geoms) if hasattr(poly, "geoms") else [poly]
+    for g in geoms:
+        if g.is_empty:
+            continue
+        for ring in [g.exterior, *g.interiors]:
+            coords = list(ring.coords)
+            for idx in range(len(coords) - 1):
+                x1, y1 = int(round(coords[idx][0])), int(round(coords[idx][1]))
+                x2, y2 = int(round(coords[idx + 1][0])), int(round(coords[idx + 1][1]))
+                if x1 == x2 and y1 != y2:
+                    s, e = min(y1, y2), max(y1, y2)
+                    my = 0.5 * (s + e)
+                    side = "left" if g.contains(Point(x1 + 0.25, my)) else "right"
+                    raw.append(_BoundarySeg(side=side, fixed=x1, start=s, end=e))
+                elif y1 == y2 and x1 != x2:
+                    s, e = min(x1, x2), max(x1, x2)
+                    mx = 0.5 * (s + e)
+                    side = "top" if g.contains(Point(mx, y1 + 0.25)) else "bottom"
+                    raw.append(_BoundarySeg(side=side, fixed=y1, start=s, end=e))
+
+    # Merge any contiguous collinear segments with the same side & fixed coordinate
+    merged: list[_BoundarySeg] = []
+    by_key: dict[tuple[str, int], list[tuple[int, int]]] = {}
+    for seg in raw:
+        by_key.setdefault((seg.side, seg.fixed), []).append((seg.start, seg.end))
+    for (side, fixed), spans in by_key.items():
+        spans.sort()
+        cur_s, cur_e = spans[0]
+        for s, e in spans[1:]:
+            if s <= cur_e:
+                cur_e = max(cur_e, e)
+            else:
+                merged.append(_BoundarySeg(side=side, fixed=fixed, start=cur_s, end=cur_e))
+                cur_s, cur_e = s, e
+        merged.append(_BoundarySeg(side=side, fixed=fixed, start=cur_s, end=cur_e))
+    return merged
+
+
 class GeometryBuilder:
     """Constructs unified walls (no duplicates), doors, and windows from SolvedLayout."""
 
@@ -52,9 +112,15 @@ class GeometryBuilder:
     def build(self, layout: SolvedLayout) -> GeometryArtifacts:
         """Build walls, openings, and Shapely-validated wall polygons without mutating input."""
         layout_copy = layout.model_copy(deep=True)
-        walls = self._build_deduplicated_walls(layout_copy)
-        doors, unplaced_doors = self._place_doors(layout_copy, walls)
-        windows, unplaced_windows = self._place_windows(layout_copy, walls, doors)
+        room_polys_units = {r.id: _room_union_polygon(r) for r in layout_copy.rooms}
+        room_segs = {
+            r.id: _extract_room_boundary_segments(r, room_polys_units[r.id])
+            for r in layout_copy.rooms
+        }
+
+        walls = self._build_deduplicated_walls(layout_copy, room_polys_units, room_segs)
+        doors, unplaced_doors = self._place_doors(layout_copy, walls, room_segs)
+        windows, unplaced_windows = self._place_windows(layout_copy, walls, doors, room_segs)
 
         room_map = {r.id: r for r in layout_copy.rooms}
         for r in layout_copy.rooms:
@@ -135,29 +201,39 @@ class GeometryBuilder:
                         )
                     )
 
-        room_poly_coords = {
-            r.id: [
-                (units_to_inches(r.x), units_to_inches(r.y)),
-                (units_to_inches(r.x2), units_to_inches(r.y)),
-                (units_to_inches(r.x2), units_to_inches(r.y2)),
-                (units_to_inches(r.x), units_to_inches(r.y2)),
-                (units_to_inches(r.x), units_to_inches(r.y)),
+        room_poly_coords: dict[str, list[tuple[float, float]]] = {}
+        for r in layout_copy.rooms:
+            upoly = room_polys_units[r.id]
+            rep_poly = (
+                max(upoly.geoms, key=lambda g: g.area)
+                if hasattr(upoly, "geoms")
+                else upoly
+            )
+            room_poly_coords[r.id] = [
+                (units_to_inches(float(px)), units_to_inches(float(py)))
+                for px, py in rep_poly.exterior.coords
             ]
-            for r in layout_copy.rooms
-        }
+
         return GeometryArtifacts(
             model=geom_model,
             wall_solid_polygons=carved_polys,
             room_polygons=room_poly_coords,
         )
 
-    def _build_deduplicated_walls(self, layout: SolvedLayout) -> list[WallSegment]:
-        """Generate perimeter and shared partition walls with zero duplicates."""
+    def _build_deduplicated_walls(
+        self,
+        layout: SolvedLayout,
+        room_polys_units: dict[str, object],
+        room_segs: dict[str, list[_BoundarySeg]],
+    ) -> list[WallSegment]:
+        """Generate perimeter and shared partition walls across polygon rooms with zero duplicates."""
         ext_t = layout.external_wall_thickness
         int_t = layout.internal_wall_thickness
         plot_w = layout.plot_width
         plot_l = layout.plot_length
-        front_open_types = set(self.rules_engine.catalog.solver_config.front_open_room_types)
+        scfg = self.rules_engine.catalog.solver_config
+        front_open_types = set(scfg.front_open_room_types)
+        open_stair_types = set(scfg.open_stair_threshold_types)
 
         walls: list[WallSegment] = []
         seen_keys: set[tuple[str, int, int, int, int]] = set()
@@ -199,131 +275,247 @@ class GeometryBuilder:
                 )
             )
 
-        def _add_shared_edge(a: SolvedRoom, b: SolvedRoom) -> None:
-            # Vertical shared wall (left/right adjacency)
-            for left_r, right_r in ((a, b), (b, a)):
-                if left_r.x2 + int_t == right_r.x or left_r.x2 == right_r.x:
-                    wx1, wx2 = left_r.x2, right_r.x
-                    oy1, oy2 = max(left_r.y, right_r.y), min(left_r.y2, right_r.y2)
-                    if oy2 > oy1:
-                        if wx2 == wx1:
-                            _add_wall(WallKind.OPEN_THRESHOLD, "vertical", wx1 - 1, oy1, wx1 + 1, oy2, 2, [a.id, b.id], is_dashed=True)
-                        else:
-                            _add_wall(WallKind.SHARED, "vertical", wx1, max(0, oy1 - int_t), wx2, min(plot_l, oy2 + int_t), wx2 - wx1, [a.id, b.id])
-            # Horizontal shared wall (top/bottom adjacency)
-            for top_r, bot_r in ((a, b), (b, a)):
-                if top_r.y2 + int_t == bot_r.y or top_r.y2 == bot_r.y:
-                    wy1, wy2 = top_r.y2, bot_r.y
-                    ox1, ox2 = max(top_r.x, bot_r.x), min(top_r.x2, bot_r.x2)
-                    if ox2 > ox1:
-                        if wy2 == wy1:
-                            _add_wall(WallKind.OPEN_THRESHOLD, "horizontal", ox1, wy1 - 1, ox2, wy1 + 1, 2, [a.id, b.id], is_dashed=True)
-                        else:
-                            _add_wall(WallKind.SHARED, "horizontal", max(0, ox1 - int_t), wy1, min(plot_w, ox2 + int_t), wy2, wy2 - wy1, [a.id, b.id])
+        def _is_open_stair_pair(a: SolvedRoom, b: SolvedRoom) -> bool:
+            return (
+                (a.type in open_stair_types and b.type == RoomType.STAIRCASE)
+                or (b.type in open_stair_types and a.type == RoomType.STAIRCASE)
+            )
+
+        def _add_shared_edges(a: SolvedRoom, b: SolvedRoom) -> None:
+            segs_a = room_segs[a.id]
+            segs_b = room_segs[b.id]
+            open_stair = _is_open_stair_pair(a, b)
+
+            # Vertical shared segments
+            for left_segs, right_segs in ((segs_a, segs_b), (segs_b, segs_a)):
+                for ls in left_segs:
+                    if ls.side != "right":
+                        continue
+                    for rs in right_segs:
+                        if rs.side != "left":
+                            continue
+                        if ls.fixed + int_t == rs.fixed or ls.fixed == rs.fixed:
+                            oy1 = max(ls.start, rs.start)
+                            oy2 = min(ls.end, rs.end)
+                            if oy2 <= oy1:
+                                continue
+                            wx1, wx2 = ls.fixed, rs.fixed
+                            if wx2 == wx1 or open_stair:
+                                mid = (wx1 + wx2) // 2
+                                _add_wall(
+                                    WallKind.OPEN_THRESHOLD,
+                                    "vertical",
+                                    mid - 1,
+                                    oy1,
+                                    mid + 1,
+                                    oy2,
+                                    2,
+                                    [a.id, b.id],
+                                    is_dashed=True,
+                                )
+                            else:
+                                _add_wall(
+                                    WallKind.SHARED,
+                                    "vertical",
+                                    wx1,
+                                    max(0, oy1 - int_t),
+                                    wx2,
+                                    min(plot_l, oy2 + int_t),
+                                    wx2 - wx1,
+                                    [a.id, b.id],
+                                )
+
+            # Horizontal shared segments
+            for top_segs, bot_segs in ((segs_a, segs_b), (segs_b, segs_a)):
+                for ts in top_segs:
+                    if ts.side != "bottom":
+                        continue
+                    for bs in bot_segs:
+                        if bs.side != "top":
+                            continue
+                        if ts.fixed + int_t == bs.fixed or ts.fixed == bs.fixed:
+                            ox1 = max(ts.start, bs.start)
+                            ox2 = min(ts.end, bs.end)
+                            if ox2 <= ox1:
+                                continue
+                            wy1, wy2 = ts.fixed, bs.fixed
+                            if wy2 == wy1 or open_stair:
+                                mid = (wy1 + wy2) // 2
+                                _add_wall(
+                                    WallKind.OPEN_THRESHOLD,
+                                    "horizontal",
+                                    ox1,
+                                    mid - 1,
+                                    ox2,
+                                    mid + 1,
+                                    2,
+                                    [a.id, b.id],
+                                    is_dashed=True,
+                                )
+                            else:
+                                _add_wall(
+                                    WallKind.SHARED,
+                                    "horizontal",
+                                    max(0, ox1 - int_t),
+                                    wy1,
+                                    min(plot_w, ox2 + int_t),
+                                    wy2,
+                                    wy2 - wy1,
+                                    [a.id, b.id],
+                                )
 
         rooms = layout.rooms
-        # 1. Single shared wall entity per adjacent room pair
+        # 1. Shared edges across all room pairs
         for i in range(len(rooms)):
             for j in range(i + 1, len(rooms)):
-                _add_shared_edge(rooms[i], rooms[j])
+                _add_shared_edges(rooms[i], rooms[j])
 
-        # 2. Room perimeter walls for sides not covered by a shared wall
+        # 2. Perimeter walls along uncovered outer/inset polygon boundary spans
         for r in rooms:
             is_open_front = r.type in front_open_types
+            for seg in room_segs[r.id]:
+                if seg.side == "left":
+                    if seg.fixed == ext_t:
+                        _add_wall(
+                            WallKind.EXTERNAL,
+                            "vertical",
+                            0,
+                            max(0, seg.start - ext_t),
+                            ext_t,
+                            min(plot_l, seg.end + ext_t),
+                            ext_t,
+                            [r.id],
+                            exterior_side=PlotSide.LEFT,
+                        )
+                    else:
+                        uncovered = _uncovered_spans(walls, "vertical", seg.fixed - int_t, seg.fixed, seg.start, seg.end)
+                        if not uncovered:
+                            continue
+                        has_neighbor = _poly_on_other_side(room_polys_units, r.id, seg, ext_t)
+                        inset_t = ext_t if (seg.fixed >= ext_t and not has_neighbor) else int_t
+                        for us, ue in uncovered:
+                            _add_wall(
+                                WallKind.EXTERNAL if inset_t == ext_t else WallKind.INTERNAL,
+                                "vertical",
+                                max(0, seg.fixed - inset_t),
+                                max(0, us - inset_t),
+                                seg.fixed,
+                                min(plot_l, ue + inset_t),
+                                inset_t,
+                                [r.id],
+                                exterior_side=PlotSide.LEFT if inset_t == ext_t else None,
+                            )
 
-            # Left edge
-            if r.x == ext_t:
-                _add_wall(WallKind.EXTERNAL, "vertical", 0, max(0, r.y - ext_t), ext_t, min(plot_l, r.y2 + ext_t), ext_t, [r.id], exterior_side=PlotSide.LEFT)
-            elif not _has_covering_wall(walls, "vertical", r.x - int_t, r.x, r.y, r.y2):
-                # Inset wall exposed to exterior uses external thickness when space allows
-                inset_t = ext_t if (r.x >= ext_t and not _room_on_other_side(rooms, r, "left", ext_t)) else int_t
-                _add_wall(
-                    WallKind.EXTERNAL if inset_t == ext_t else WallKind.INTERNAL,
-                    "vertical",
-                    max(0, r.x - inset_t),
-                    max(0, r.y - inset_t),
-                    r.x,
-                    min(plot_l, r.y2 + inset_t),
-                    inset_t,
-                    [r.id],
-                    exterior_side=PlotSide.LEFT if inset_t == ext_t else None,
-                )
+                elif seg.side == "right":
+                    if seg.fixed == plot_w - ext_t:
+                        _add_wall(
+                            WallKind.EXTERNAL,
+                            "vertical",
+                            plot_w - ext_t,
+                            max(0, seg.start - ext_t),
+                            plot_w,
+                            min(plot_l, seg.end + ext_t),
+                            ext_t,
+                            [r.id],
+                            exterior_side=PlotSide.RIGHT,
+                        )
+                    else:
+                        uncovered = _uncovered_spans(walls, "vertical", seg.fixed, seg.fixed + int_t, seg.start, seg.end)
+                        if not uncovered:
+                            continue
+                        has_neighbor = _poly_on_other_side(room_polys_units, r.id, seg, ext_t)
+                        inset_t = ext_t if (plot_w - seg.fixed >= ext_t and not has_neighbor) else int_t
+                        for us, ue in uncovered:
+                            _add_wall(
+                                WallKind.EXTERNAL if inset_t == ext_t else WallKind.INTERNAL,
+                                "vertical",
+                                seg.fixed,
+                                max(0, us - inset_t),
+                                min(plot_w, seg.fixed + inset_t),
+                                min(plot_l, ue + inset_t),
+                                inset_t,
+                                [r.id],
+                                exterior_side=PlotSide.RIGHT if inset_t == ext_t else None,
+                            )
 
-            # Right edge
-            if r.x2 == plot_w - ext_t:
-                _add_wall(WallKind.EXTERNAL, "vertical", plot_w - ext_t, max(0, r.y - ext_t), plot_w, min(plot_l, r.y2 + ext_t), ext_t, [r.id], exterior_side=PlotSide.RIGHT)
-            elif not _has_covering_wall(walls, "vertical", r.x2, r.x2 + int_t, r.y, r.y2):
-                inset_t = ext_t if (plot_w - r.x2 >= ext_t and not _room_on_other_side(rooms, r, "right", ext_t)) else int_t
-                _add_wall(
-                    WallKind.EXTERNAL if inset_t == ext_t else WallKind.INTERNAL,
-                    "vertical",
-                    r.x2,
-                    max(0, r.y - inset_t),
-                    min(plot_w, r.x2 + inset_t),
-                    min(plot_l, r.y2 + inset_t),
-                    inset_t,
-                    [r.id],
-                    exterior_side=PlotSide.RIGHT if inset_t == ext_t else None,
-                )
+                elif seg.side == "top":
+                    if seg.fixed == ext_t:
+                        _add_wall(
+                            WallKind.EXTERNAL,
+                            "horizontal",
+                            max(0, seg.start - ext_t),
+                            0,
+                            min(plot_w, seg.end + ext_t),
+                            ext_t,
+                            ext_t,
+                            [r.id],
+                            exterior_side=PlotSide.REAR,
+                        )
+                    else:
+                        uncovered = _uncovered_spans(walls, "horizontal", seg.fixed - int_t, seg.fixed, seg.start, seg.end)
+                        if not uncovered:
+                            continue
+                        has_neighbor = _poly_on_other_side(room_polys_units, r.id, seg, ext_t)
+                        inset_t = ext_t if (seg.fixed >= ext_t and not has_neighbor) else int_t
+                        for us, ue in uncovered:
+                            _add_wall(
+                                WallKind.EXTERNAL if inset_t == ext_t else WallKind.INTERNAL,
+                                "horizontal",
+                                max(0, us - inset_t),
+                                max(0, seg.fixed - inset_t),
+                                min(plot_w, ue + inset_t),
+                                seg.fixed,
+                                inset_t,
+                                [r.id],
+                                exterior_side=PlotSide.REAR if inset_t == ext_t else None,
+                            )
 
-            # Top / Rear edge
-            if r.y == ext_t:
-                _add_wall(WallKind.EXTERNAL, "horizontal", max(0, r.x - ext_t), 0, min(plot_w, r.x2 + ext_t), ext_t, ext_t, [r.id], exterior_side=PlotSide.REAR)
-            elif not _has_covering_wall(walls, "horizontal", r.y - int_t, r.y, r.x, r.x2):
-                inset_t = ext_t if (r.y >= ext_t and not _room_on_other_side(rooms, r, "top", ext_t)) else int_t
-                _add_wall(
-                    WallKind.EXTERNAL if inset_t == ext_t else WallKind.INTERNAL,
-                    "horizontal",
-                    max(0, r.x - inset_t),
-                    max(0, r.y - inset_t),
-                    min(plot_w, r.x2 + inset_t),
-                    r.y,
-                    inset_t,
-                    [r.id],
-                    exterior_side=PlotSide.REAR if inset_t == ext_t else None,
-                )
-
-            # Bottom / Front edge
-            if r.y2 == plot_l - ext_t:
-                _add_wall(
-                    WallKind.EXTERNAL,
-                    "horizontal",
-                    max(0, r.x - ext_t),
-                    plot_l - ext_t,
-                    min(plot_w, r.x2 + ext_t),
-                    plot_l,
-                    ext_t,
-                    [r.id],
-                    exterior_side=PlotSide.FRONT,
-                    is_dashed=(r.type == RoomType.PORCH),
-                )
-            elif r.y2 == plot_l:
-                _add_wall(
-                    WallKind.OPEN_THRESHOLD,
-                    "horizontal",
-                    r.x,
-                    plot_l - 2,
-                    r.x2,
-                    plot_l,
-                    2,
-                    [r.id],
-                    exterior_side=PlotSide.FRONT,
-                    is_dashed=True,
-                )
-            elif not _has_covering_wall(walls, "horizontal", r.y2, r.y2 + int_t, r.x, r.x2):
-                inset_t = ext_t if (plot_l - r.y2 >= ext_t and not _room_on_other_side(rooms, r, "bottom", ext_t)) else int_t
-                _add_wall(
-                    WallKind.EXTERNAL if inset_t == ext_t else WallKind.INTERNAL,
-                    "horizontal",
-                    max(0, r.x - inset_t),
-                    r.y2,
-                    min(plot_w, r.x2 + inset_t),
-                    min(plot_l, r.y2 + inset_t),
-                    inset_t,
-                    [r.id],
-                    exterior_side=PlotSide.FRONT if inset_t == ext_t else None,
-                    is_dashed=is_open_front,
-                )
+                elif seg.side == "bottom":
+                    if seg.fixed == plot_l - ext_t:
+                        _add_wall(
+                            WallKind.EXTERNAL,
+                            "horizontal",
+                            max(0, seg.start - ext_t),
+                            plot_l - ext_t,
+                            min(plot_w, seg.end + ext_t),
+                            plot_l,
+                            ext_t,
+                            [r.id],
+                            exterior_side=PlotSide.FRONT,
+                            is_dashed=(r.type == RoomType.PORCH),
+                        )
+                    elif seg.fixed == plot_l:
+                        _add_wall(
+                            WallKind.OPEN_THRESHOLD,
+                            "horizontal",
+                            seg.start,
+                            plot_l - 2,
+                            seg.end,
+                            plot_l,
+                            2,
+                            [r.id],
+                            exterior_side=PlotSide.FRONT,
+                            is_dashed=True,
+                        )
+                    else:
+                        uncovered = _uncovered_spans(walls, "horizontal", seg.fixed, seg.fixed + int_t, seg.start, seg.end)
+                        if not uncovered:
+                            continue
+                        has_neighbor = _poly_on_other_side(room_polys_units, r.id, seg, ext_t)
+                        inset_t = ext_t if (plot_l - seg.fixed >= ext_t and not has_neighbor) else int_t
+                        for us, ue in uncovered:
+                            _add_wall(
+                                WallKind.EXTERNAL if inset_t == ext_t else WallKind.INTERNAL,
+                                "horizontal",
+                                max(0, us - inset_t),
+                                seg.fixed,
+                                min(plot_w, ue + inset_t),
+                                min(plot_l, seg.fixed + inset_t),
+                                inset_t,
+                                [r.id],
+                                exterior_side=PlotSide.FRONT if inset_t == ext_t else None,
+                                is_dashed=is_open_front,
+                            )
 
         return walls
 
@@ -331,8 +523,9 @@ class GeometryBuilder:
         self,
         layout: SolvedLayout,
         walls: list[WallSegment],
+        room_segs: dict[str, list[_BoundarySeg]],
     ) -> tuple[list[DoorOpening], list[tuple[str, str]]]:
-        """Place DoorOpenings strictly inside shared walls; track any unplaced mandatory pairs."""
+        """Place DoorOpenings strictly inside shared polygon walls; track unplaced mandatory pairs."""
         room_map = {r.id: r for r in layout.rooms}
         catalog = self.rules_engine.catalog
         ocfg = catalog.openings
@@ -360,18 +553,29 @@ class GeometryBuilder:
                 if rel.mandatory:
                     unplaced.append((ra.id, rb.id))
                 continue
-            w = candidate_walls[0]
 
-            if w.orientation == "horizontal":
-                seg_start = max(ra.x, rb.x) - w.x1
-                seg_end = min(ra.x2, rb.x2) - w.x1
-                wall_len = w.x2 - w.x1
-            else:
-                seg_start = max(ra.y, rb.y) - w.y1
-                seg_end = min(ra.y2, rb.y2) - w.y1
-                wall_len = w.y2 - w.y1
+            best_wall_choice: tuple[int, WallSegment, int, int, _BoundarySeg, _BoundarySeg] | None = None
+            for cand_w in candidate_walls:
+                match = _shared_contact_on_wall(
+                    cand_w,
+                    room_segs[ra.id],
+                    room_segs[rb.id],
+                    int_t=layout.internal_wall_thickness,
+                )
+                if match is None:
+                    continue
+                seg_s, seg_e, seg_a, seg_b = match
+                span_len = seg_e - seg_s
+                if best_wall_choice is None or span_len > best_wall_choice[0]:
+                    best_wall_choice = (span_len, cand_w, seg_s, seg_e, seg_a, seg_b)
 
-            avail = seg_end - seg_start
+            if best_wall_choice is None:
+                if rel.mandatory:
+                    unplaced.append((ra.id, rb.id))
+                continue
+
+            avail, w, seg_start, seg_end, _seg_a, seg_b = best_wall_choice
+            wall_len = (w.x2 - w.x1) if w.orientation == "horizontal" else (w.y2 - w.y1)
             if avail <= 0:
                 if rel.mandatory:
                     unplaced.append((ra.id, rb.id))
@@ -414,13 +618,12 @@ class GeometryBuilder:
 
             if w.orientation == "horizontal":
                 dx1, dy1, dx2, dy2 = w.x1 + pos, w.y1, w.x1 + pos + door_w, w.y2
-                open_dir = "south" if rb.y >= ra.y2 else "north"
-                # Hinge toward closer perpendicular wall of target room rb
-                hinge_at_end = (dx1 - rb.x) > (rb.x2 - dx2)
+                open_dir = "south" if seg_b.side == "top" else "north"
+                hinge_at_end = (dx1 - seg_b.start) > (seg_b.end - dx2)
             else:
                 dx1, dy1, dx2, dy2 = w.x1, w.y1 + pos, w.x2, w.y1 + pos + door_w
-                open_dir = "east" if rb.x >= ra.x2 else "west"
-                hinge_at_end = (dy1 - rb.y) > (rb.y2 - dy2)
+                open_dir = "east" if seg_b.side == "left" else "west"
+                hinge_at_end = (dy1 - seg_b.start) > (seg_b.end - dy2)
 
             door_idx += 1
             tag = ocfg.arch_tag if is_arch else catalog.door_tag_for_width(door_w)
@@ -449,6 +652,7 @@ class GeometryBuilder:
         layout: SolvedLayout,
         walls: list[WallSegment],
         doors: list[DoorOpening],
+        room_segs: dict[str, list[_BoundarySeg]],
     ) -> tuple[list[WindowOpening], list[str]]:
         """Place windows/ventilators strictly on open_sides external walls or O.T.S. walls."""
         catalog = self.rules_engine.catalog
@@ -476,7 +680,6 @@ class GeometryBuilder:
             desired_w = cfg.window_width or ocfg.window_width
             is_vent = room.type in vent_room_types
 
-            # Candidate walls: external walls on open_sides OR shared walls with open providers
             candidates = [
                 w
                 for w in walls
@@ -491,68 +694,67 @@ class GeometryBuilder:
             placed = False
             for w in candidates:
                 wall_len = (w.x2 - w.x1) if w.orientation == "horizontal" else (w.y2 - w.y1)
-                if w.orientation == "horizontal":
-                    seg_start = max(0, room.x - w.x1)
-                    seg_end = min(wall_len, room.x2 - w.x1)
-                else:
-                    seg_start = max(0, room.y - w.y1)
-                    seg_end = min(wall_len, room.y2 - w.y1)
-
-                avail = seg_end - seg_start
-                if avail < ocfg.min_opening_span:
+                spans = _room_spans_on_wall(w, room_segs[room.id])
+                if not spans:
                     continue
-                win_w = min(
-                    desired_w,
-                    avail - ocfg.window_margin if avail >= ocfg.window_margin_threshold else avail,
-                )
-                center_start = seg_start + max(0, (avail - win_w) // 2)
-                pos = _find_free_offset(
-                    seg_start=seg_start,
-                    preferred_start=center_start,
-                    seg_end=seg_end,
-                    width=win_w,
-                    occupied=used_spans.get(w.id, []),
-                    wall_len=wall_len,
-                    step=ocfg.offset_step,
-                )
-                if pos is None:
-                    continue
-                used_spans.setdefault(w.id, []).append((pos, pos + win_w))
-
-                if w.orientation == "horizontal":
-                    wx1, wy1, wx2, wy2 = w.x1 + pos, w.y1, w.x1 + pos + win_w, w.y2
-                else:
-                    wx1, wy1, wx2, wy2 = w.x1, w.y1 + pos, w.x2, w.y1 + pos + win_w
-
-                other_open = next(
-                    (room_map[oid].id for oid in w.room_ids if oid != room.id and oid in vent_providers),
-                    "exterior",
-                )
-                win_idx += 1
-                tag = (
-                    ocfg.ventilator_tag
-                    if is_vent
-                    else (ocfg.kitchen_window_tag if room.type == RoomType.KITCHEN else ocfg.default_window_tag)
-                )
-                windows.append(
-                    WindowOpening(
-                        id=f"WIN_{win_idx:03d}",
-                        tag=tag,
-                        wall_id=w.id,
-                        width=win_w,
-                        height=ocfg.ventilator_height if is_vent else ocfg.window_height,
-                        position_along_wall=pos,
-                        x1=wx1,
-                        y1=wy1,
-                        x2=wx2,
-                        y2=wy2,
-                        room_id=room.id,
-                        exterior_or_ots=other_open,
-                        is_ventilator=is_vent,
+                for seg_start, seg_end in sorted(spans, key=lambda sp: -(sp[1] - sp[0])):
+                    avail = seg_end - seg_start
+                    if avail < ocfg.min_opening_span:
+                        continue
+                    win_w = min(
+                        desired_w,
+                        avail - ocfg.window_margin if avail >= ocfg.window_margin_threshold else avail,
                     )
-                )
-                placed = True
-                break
+                    center_start = seg_start + max(0, (avail - win_w) // 2)
+                    pos = _find_free_offset(
+                        seg_start=seg_start,
+                        preferred_start=center_start,
+                        seg_end=seg_end,
+                        width=win_w,
+                        occupied=used_spans.get(w.id, []),
+                        wall_len=wall_len,
+                        step=ocfg.offset_step,
+                    )
+                    if pos is None:
+                        continue
+                    used_spans.setdefault(w.id, []).append((pos, pos + win_w))
+
+                    if w.orientation == "horizontal":
+                        wx1, wy1, wx2, wy2 = w.x1 + pos, w.y1, w.x1 + pos + win_w, w.y2
+                    else:
+                        wx1, wy1, wx2, wy2 = w.x1, w.y1 + pos, w.x2, w.y1 + pos + win_w
+
+                    other_open = next(
+                        (room_map[oid].id for oid in w.room_ids if oid != room.id and oid in vent_providers),
+                        "exterior",
+                    )
+                    win_idx += 1
+                    tag = (
+                        ocfg.ventilator_tag
+                        if is_vent
+                        else (ocfg.kitchen_window_tag if room.type == RoomType.KITCHEN else ocfg.default_window_tag)
+                    )
+                    windows.append(
+                        WindowOpening(
+                            id=f"WIN_{win_idx:03d}",
+                            tag=tag,
+                            wall_id=w.id,
+                            width=win_w,
+                            height=ocfg.ventilator_height if is_vent else ocfg.window_height,
+                            position_along_wall=pos,
+                            x1=wx1,
+                            y1=wy1,
+                            x2=wx2,
+                            y2=wy2,
+                            room_id=room.id,
+                            exterior_or_ots=other_open,
+                            is_ventilator=is_vent,
+                        )
+                    )
+                    placed = True
+                    break
+                if placed:
+                    break
 
             if not placed and needs_win:
                 unplaced_required.append(room.id)
@@ -560,49 +762,142 @@ class GeometryBuilder:
         return windows, unplaced_required
 
 
-def _room_on_other_side(
-    rooms: list[SolvedRoom],
-    room: SolvedRoom,
-    side: str,
+def _shared_contact_on_wall(
+    w: WallSegment,
+    segs_a: list[_BoundarySeg],
+    segs_b: list[_BoundarySeg],
+    int_t: int = 9,
+) -> tuple[int, int, _BoundarySeg, _BoundarySeg] | None:
+    """Return (seg_start, seg_end, seg_a, seg_b) in wall-local coords for touching sides on `w`."""
+    best: tuple[int, int, int, _BoundarySeg, _BoundarySeg] | None = None
+    w_start = w.x1 if w.orientation == "horizontal" else w.y1
+    w_len = (w.x2 - w.x1) if w.orientation == "horizontal" else (w.y2 - w.y1)
+    expected_pair = {("top", "bottom"), ("bottom", "top")} if w.orientation == "horizontal" else {("left", "right"), ("right", "left")}
+    w_t1, w_t2 = (w.y1, w.y2) if w.orientation == "horizontal" else (w.x1, w.x2)
+
+    for sa in segs_a:
+        if sa.orientation != w.orientation:
+            continue
+        for sb in segs_b:
+            if sb.orientation != w.orientation or (sa.side, sb.side) not in expected_pair:
+                continue
+            low_f, high_f = min(sa.fixed, sb.fixed), max(sa.fixed, sb.fixed)
+            if high_f - low_f > int_t:
+                continue
+            matches_thickness = (w_t1 <= low_f and high_f <= w_t2) or (
+                w.kind == WallKind.OPEN_THRESHOLD and (low_f - 1) <= w_t1 and w_t2 <= (high_f + 1)
+            )
+            if not matches_thickness:
+                continue
+            ov1 = max(sa.start, sb.start) - w_start
+            ov2 = min(sa.end, sb.end) - w_start
+            ov1_c = max(0, ov1)
+            ov2_c = min(w_len, ov2)
+            span = ov2_c - ov1_c
+            if span > 0 and (best is None or span > best[0]):
+                best = (span, ov1_c, ov2_c, sa, sb)
+
+    if best is None:
+        return None
+    return best[1], best[2], best[3], best[4]
+
+
+def _room_spans_on_wall(
+    w: WallSegment,
+    segs: list[_BoundarySeg],
+) -> list[tuple[int, int]]:
+    """Return wall-local [start, end] spans where `segs` touch wall `w`."""
+    w_start = w.x1 if w.orientation == "horizontal" else w.y1
+    w_len = (w.x2 - w.x1) if w.orientation == "horizontal" else (w.y2 - w.y1)
+    w_t1, w_t2 = (w.y1, w.y2) if w.orientation == "horizontal" else (w.x1, w.x2)
+    spans: list[tuple[int, int]] = []
+    for seg in segs:
+        if seg.orientation != w.orientation:
+            continue
+        if seg.fixed in (w_t1, w_t2) or (w_t1 <= seg.fixed <= w_t2):
+            s = max(0, seg.start - w_start)
+            e = min(w_len, seg.end - w_start)
+            if e > s:
+                spans.append((s, e))
+    return spans
+
+
+def _poly_on_other_side(
+    room_polys_units: dict[str, object],
+    room_id: str,
+    seg: _BoundarySeg,
     probe: int,
 ) -> bool:
-    """True if any other room overlaps the space immediately outside `room` on `side`."""
-    for other in rooms:
-        if other.id == room.id:
+    """True if any other room polygon overlaps the band `probe` outside boundary `seg`."""
+    if seg.side == "left":
+        pbox = box(seg.fixed - probe, seg.start, seg.fixed, seg.end)
+    elif seg.side == "right":
+        pbox = box(seg.fixed, seg.start, seg.fixed + probe, seg.end)
+    elif seg.side == "top":
+        pbox = box(seg.start, seg.fixed - probe, seg.end, seg.fixed)
+    else:
+        pbox = box(seg.start, seg.fixed, seg.end, seg.fixed + probe)
+
+    for oid, opoly in room_polys_units.items():
+        if oid == room_id:
             continue
-        if side == "left":
-            if other.x2 > room.x - probe and other.x < room.x and other.y < room.y2 and other.y2 > room.y:
-                return True
-        elif side == "right":
-            if other.x < room.x2 + probe and other.x2 > room.x2 and other.y < room.y2 and other.y2 > room.y:
-                return True
-        elif side == "top":
-            if other.y2 > room.y - probe and other.y < room.y and other.x < room.x2 and other.x2 > room.x:
-                return True
-        elif side == "bottom":
-            if other.y < room.y2 + probe and other.y2 > room.y2 and other.x < room.x2 and other.x2 > room.x:
-                return True
+        if opoly.intersects(pbox) and opoly.intersection(pbox).area > 1e-6:
+            return True
     return False
 
 
-def _has_covering_wall(
+def _uncovered_spans(
     walls: list[WallSegment],
     orientation: str,
     t1: int,
     t2: int,
     span_start: int,
     span_end: int,
-) -> bool:
+) -> list[tuple[int, int]]:
+    """Subtract existing walls (including perpendicular wall corners & open thresholds) covering [t1, t2]."""
+    covered: list[tuple[int, int]] = []
+    threshold_ends: set[int] = set()
     for w in walls:
-        if w.orientation != orientation:
-            continue
-        if orientation == "vertical" and w.x1 == t1 and w.x2 == t2:
-            if w.y1 <= span_start and w.y2 >= span_end:
-                return True
-        if orientation == "horizontal" and w.y1 == t1 and w.y2 == t2:
-            if w.x1 <= span_start and w.x2 >= span_end:
-                return True
-    return False
+        if orientation == "vertical":
+            if w.orientation == "vertical":
+                w_cov_t = (w.x1 <= t1 and w.x2 >= t2) or (w.kind == WallKind.OPEN_THRESHOLD and t1 <= w.x1 <= t2)
+                if w_cov_t and w.y2 > span_start and w.y1 < span_end:
+                    s, e = max(span_start, w.y1), min(span_end, w.y2)
+                    covered.append((s, e))
+                    if w.kind == WallKind.OPEN_THRESHOLD:
+                        threshold_ends.update((s, e))
+            elif not w.is_dashed and w.x1 <= t1 and w.x2 >= t2 and w.y2 > span_start and w.y1 < span_end:
+                covered.append((max(span_start, w.y1), min(span_end, w.y2)))
+        else:
+            if w.orientation == "horizontal":
+                w_cov_t = (w.y1 <= t1 and w.y2 >= t2) or (w.kind == WallKind.OPEN_THRESHOLD and t1 <= w.y1 <= t2)
+                if w_cov_t and w.x2 > span_start and w.x1 < span_end:
+                    s, e = max(span_start, w.x1), min(span_end, w.x2)
+                    covered.append((s, e))
+                    if w.kind == WallKind.OPEN_THRESHOLD:
+                        threshold_ends.update((s, e))
+            elif not w.is_dashed and w.y1 <= t1 and w.y2 >= t2 and w.x2 > span_start and w.x1 < span_end:
+                covered.append((max(span_start, w.x1), min(span_end, w.x2)))
+
+    if not covered:
+        return [(span_start, span_end)]
+
+    covered.sort()
+    uncovered: list[tuple[int, int]] = []
+    cur = span_start
+    for cs, ce in covered:
+        if cs > cur:
+            uncovered.append((cur, cs))
+        cur = max(cur, ce)
+    if cur < span_end:
+        uncovered.append((cur, span_end))
+
+    strip_t = max(1, t2 - t1)
+    return [
+        (s, e)
+        for s, e in uncovered
+        if e > s and not ((e - s) <= strip_t and (s in threshold_ends or e in threshold_ends))
+    ]
 
 
 def _find_free_offset(

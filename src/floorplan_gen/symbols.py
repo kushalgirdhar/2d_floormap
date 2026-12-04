@@ -342,6 +342,8 @@ def build_dimension_lines(
 def build_room_labels(
     rooms: list[SolvedRoom],
     style: StyleConfig | None = None,
+    gate_room_id: str | None = None,
+    gate_leaf_len: float = 0.0,
 ) -> list[TextPrimitive]:
     """Generate centered serif room labels auto-fitted inside clear room boundaries."""
     st = style or StyleConfig()
@@ -361,6 +363,12 @@ def build_room_labels(
             max(st.base_font_min, (w_in * 0.78) / max(1, longest * 0.58)),
             h_in * 0.25,
         )
+
+        # Keep front entrance room label cleanly above inward Main Gate swing arcs
+        if gate_room_id is not None and r.id == gate_room_id and gate_leaf_len > 0.0:
+            clear_h = h_in - min(h_in * 0.65, gate_leaf_len)
+            if clear_h >= font_sz * 2.8 and (cy + font_sz * 1.2) > (units_to_inches(r.y2) - gate_leaf_len):
+                cy = units_to_inches(r.y) + clear_h / 2.0
 
         if len(lines) == 1:
             out.append(TextPrimitive(cx, cy + font_sz * 0.35, lines[0], font_size=font_sz, fill=st.label_color, layer="LABELS"))
@@ -423,14 +431,13 @@ def build_extra_cad_symbols(
     return out
 
 
-def _add_main_gate_and_ramp(
+def _select_main_gate_geometry(
     geom: GeometryModel,
     st: StyleConfig,
-    out: list[LinePrimitive | ArcPrimitive | TextPrimitive],
-) -> float:
-    """Draw front Main Gate (pillars + double-leaf inward swing) and driveway Ramp; return footer Y offset."""
+) -> tuple[SolvedRoom, float, float, float, float, float] | None:
+    """Resolve front Main Gate room and (gx1, gx2, gy, gate_w, leaf_len) in inches."""
     if not st.show_main_gate or not geom.layout.rooms:
-        return 0.0
+        return None
 
     layout = geom.layout
     pl = units_to_inches(layout.plot_length)
@@ -458,8 +465,25 @@ def _add_main_gate_and_ramp(
     mid_x = (rx1 + rx2) / 2.0
     gx1 = mid_x - gate_w / 2.0
     gx2 = mid_x + gate_w / 2.0
-    gy = pl
-    leaf_len = gate_w / 2.0
+    return gate_room, gx1, gx2, pl, gate_w, gate_w / 2.0
+
+
+def _add_main_gate_and_ramp(
+    geom: GeometryModel,
+    st: StyleConfig,
+    out: list[LinePrimitive | ArcPrimitive | TextPrimitive],
+) -> float:
+    """Draw front Main Gate (pillars + double-leaf inward swing) and driveway Ramp; return footer Y offset."""
+    gate_geom = _select_main_gate_geometry(geom, st)
+    if gate_geom is None:
+        return 0.0
+
+    gate_room, gx1, gx2, gy, gate_w, leaf_len = gate_geom
+    rx1 = units_to_inches(gate_room.x)
+    rx2 = units_to_inches(gate_room.x2)
+    room_w = rx2 - rx1
+    pillar = min(st.main_gate_pillar_inches, max(3.0, room_w * 0.08))
+    mid_x = (gx1 + gx2) / 2.0
 
     # Gate pillars at jambs
     p_l = max(rx1, gx1 - pillar)
@@ -566,11 +590,19 @@ def build_all_symbols(
 ) -> SymbolBundle:
     """Assemble complete symbol layers from a finalized GeometryModel."""
     st = style or StyleConfig()
+    gate_geom = _select_main_gate_geometry(geom, st)
+    gate_room_id = gate_geom[0].id if gate_geom is not None else None
+    gate_leaf_len = gate_geom[5] if gate_geom is not None else 0.0
     return SymbolBundle(
         doors=build_door_symbols(geom.doors, style=st, show_tags=show_tags),
         windows=build_window_symbols(geom.windows, style=st, show_tags=show_tags),
         stairs=build_staircase_symbols(geom.layout.rooms, geom.layout.staircases, style=st),
         dimensions=build_dimension_lines(geom, style=st),
-        labels=build_room_labels(geom.layout.rooms, style=st),
+        labels=build_room_labels(
+            geom.layout.rooms,
+            style=st,
+            gate_room_id=gate_room_id,
+            gate_leaf_len=gate_leaf_len,
+        ),
         extras=build_extra_cad_symbols(geom, style=st),
     )
