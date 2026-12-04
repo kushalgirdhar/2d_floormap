@@ -44,6 +44,15 @@ def shape_layout_voids(
         max_expand_step=max(1, scfg.min_extension_width_units - 1),
     )
 
+    # Pass 1b: Expand O.T.S. lightwells flat within max_dimension so L-wings don't block daylight
+    _widen_rooms_flat(
+        layout=layout,
+        req_by_id=req_by_id,
+        rules_engine=rules_engine,
+        max_expand_step=None,
+        only_open_to_sky=True,
+    )
+
     # Pass 2: Absorb usable leftover pockets (>= min_extension_width_units) into L-shape wings
     _absorb_voids_into_wings(
         layout=layout,
@@ -154,6 +163,7 @@ def _widen_rooms_flat(
     req_by_id: dict[str, RoomRequirement],
     rules_engine: ArchitecturalRulesEngine,
     max_expand_step: int | None,
+    only_open_to_sky: bool = False,
 ) -> None:
     """Expand room core rectangles along clear outer sides to remove flat slivers/gaps."""
     ext_t = layout.external_wall_thickness
@@ -183,6 +193,8 @@ def _widen_rooms_flat(
         changed = False
         iters += 1
         for room in rooms_ordered:
+            if only_open_to_sky and not rules_engine.catalog.get(room.type).is_open_to_sky:
+                continue
             req = req_by_id.get(room.id)
             if not _can_flex_core(req):
                 continue
@@ -247,7 +259,7 @@ def _widen_rooms_flat(
                     cand = RoomRect(x=rc.x, y=limit, width=rc.width, length=rc.length + delta)
 
                 # For non-sliver Pass 3, do not swallow spaces >= min_ext that border a shape_flexible room
-                if max_expand_step is None and room.type not in scfg.shape_flexible_room_types and delta >= scfg.min_extension_width_units:
+                if not only_open_to_sky and max_expand_step is None and room.type not in scfg.shape_flexible_room_types and delta >= scfg.min_extension_width_units:
                     if _void_touches_flexible_room(cand, rc, side, int_t, layout, set(scfg.shape_flexible_room_types)):
                         continue
 
@@ -257,7 +269,7 @@ def _widen_rooms_flat(
                     cand.width,
                     cand.length,
                     rules_engine,
-                    allow_trap_relax=(max_expand_step is None),
+                    allow_trap_relax=(max_expand_step is None and not only_open_to_sky),
                 ):
                     continue
                 if _violates_same_type_gap(room, cand, layout, rules_engine):

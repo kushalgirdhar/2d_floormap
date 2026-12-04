@@ -59,7 +59,7 @@ class SVGRenderer:
             if len(poly.exterior) < 3:
                 continue
             path = draw.Path(
-                fill=st.paper_color,
+                fill=st.wall_fill_color,
                 fill_rule="evenodd",
                 stroke=st.wall_stroke_color,
                 stroke_width=st.wall_stroke_width,

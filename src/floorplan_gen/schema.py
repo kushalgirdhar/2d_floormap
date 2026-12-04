@@ -195,12 +195,12 @@ class SolverWeightsConfig(BaseModel):
     ventilation_miss_penalty: int = 300
     center_hub_weight: int = 3
     same_type_touch_penalty: int = 2000
-    wall_partner_miss_penalty: int = 900
+    wall_partner_miss_penalty: int = 1500
 
 
 class SolverConfig(BaseModel):
     timeout_seconds: float = 10.0
-    num_search_workers: int = 4
+    num_search_workers: int = 1
     random_seed: int = 42
     usable_area_factor: float = 0.85
     area_scale_min: float = 0.65
@@ -262,6 +262,7 @@ class SolverConfig(BaseModel):
 
 class StyleConfig(BaseModel):
     paper_color: str = "#FFFFFF"
+    wall_fill_color: str = "#000000"
     wall_stroke_color: str = "#000000"
     wall_stroke_width: float = 1.25
     dashed_wall_color: str = "#444444"
