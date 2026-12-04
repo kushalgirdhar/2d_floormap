@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from importlib import resources
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +22,17 @@ from floorplan_gen.schema import (
     ZonesConfig,
 )
 
-DEFAULT_RULES_PATH = Path(__file__).resolve().parents[3] / "configs" / "default_rules.json"
+def _resolve_default_rules_path() -> Path:
+    repo_root = Path(__file__).resolve().parents[3] / "configs" / "default_rules.json"
+    if repo_root.exists():
+        return repo_root
+    bundled = Path(__file__).resolve().parents[1] / "configs" / "default_rules.json"
+    if bundled.exists():
+        return bundled
+    return Path(str(resources.files("floorplan_gen").joinpath("configs/default_rules.json")))
+
+
+DEFAULT_RULES_PATH = _resolve_default_rules_path()
 
 
 class RoomCatalog:
@@ -35,6 +46,7 @@ class RoomCatalog:
         self.external_wall_thickness: int = int(walls.get("external_wall_thickness", 18))
         self.internal_wall_thickness: int = int(walls.get("internal_wall_thickness", 9))
         self.open_edge_thickness: int = int(walls.get("open_edge_thickness", 0))
+        self.open_threshold_thickness: int = int(walls.get("open_threshold_thickness", 2))
 
         self.openings = OpeningsConfig(**config_data.get("openings", {}))
         self.zones = ZonesConfig(**config_data.get("zones", {}))

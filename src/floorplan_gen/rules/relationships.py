@@ -109,7 +109,7 @@ def infer_default_relationships(
     }
     if primary_entrance:
         for extra_ent in entrances[1:]:
-            anchor = primary_hub if (primary_hub and extra_ent.type == RoomType.PORCH) else primary_entrance
+            anchor = primary_hub if primary_hub is not None else primary_entrance
             _add(anchor.id, extra_ent.id, RelationshipType.OPEN_ARCH_CONNECTION, mandatory=True)
             connected_spine.add(extra_ent.id)
 
@@ -136,6 +136,8 @@ def infer_default_relationships(
     type_seen_count: dict[RoomType, int] = {}
     used_parents_by_child_type: dict[RoomType, list[str]] = {}
     used_partners_by_child_type: dict[RoomType, list[str]] = {}
+
+    open_arch_child_parent_pairs = set(tmpl.open_arch_child_parent_pairs)
 
     for req in rooms:
         if req.id in connected_spine:
@@ -184,8 +186,7 @@ def infer_default_relationships(
             used_parents_by_child_type.setdefault(req.type, []).append(parent.id)
             rel_type = att_rule.relationship if att_rule else RelationshipType.DOOR_CONNECTION
             is_mand = att_rule.mandatory if att_rule else True
-            # Dining-to-kitchen uses OPEN_ARCH_CONNECTION naturally when attached to dining
-            if req.type == RoomType.KITCHEN and parent.type == RoomType.DINING_ROOM:
+            if (req.type, parent.type) in open_arch_child_parent_pairs:
                 rel_type = RelationshipType.OPEN_ARCH_CONNECTION
             _add(parent.id, req.id, rel_type, mandatory=is_mand)
 

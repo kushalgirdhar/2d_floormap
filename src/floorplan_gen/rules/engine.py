@@ -72,8 +72,10 @@ class ArchitecturalRulesEngine:
                 "At least one exterior plot side must be open to air/road (for example: check 'Front' for a road-facing row house).",
             )
 
+        tmpl = self.catalog.relationship_templates
+        circulation_types = set(tmpl.hub_types) | set(tmpl.reception_types) | set(tmpl.entrance_types)
         types_present = {r.type for r in spec.rooms}
-        if not (types_present & {RoomType.LOBBY, RoomType.LIVING_ROOM, RoomType.CORRIDOR, RoomType.DRAWING_ROOM, RoomType.PORCH}):
+        if circulation_types and not (types_present & circulation_types):
             report.add_warning(
                 "NO_CIRCULATION_HUB",
                 "No central Lobby, Hall, or Porch was included, so rooms connect directly through one another "
