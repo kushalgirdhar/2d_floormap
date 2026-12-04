@@ -338,17 +338,20 @@ class ArchitecturalRulesEngine:
 
 
 def _shared_wall_span(a: SolvedRoom, b: SolvedRoom, wall_t: int) -> int:
-    """Return shared parallel overlap length if rooms share a wall (gap 0 or wall_t)."""
+    """Return total shared parallel overlap length across component rectangles (gap 0 or wall_t)."""
     allowed_gaps = {0, wall_t}
-    if abs(b.x - a.x2) in allowed_gaps or abs(a.x - b.x2) in allowed_gaps:
-        overlap_y = min(a.y2, b.y2) - max(a.y, b.y)
-        if overlap_y > 0:
-            return overlap_y
-    if abs(b.y - a.y2) in allowed_gaps or abs(a.y - b.y2) in allowed_gaps:
-        overlap_x = min(a.x2, b.x2) - max(a.x, b.x)
-        if overlap_x > 0:
-            return overlap_x
-    return 0
+    total = 0
+    for ra in a.all_rects:
+        for rb in b.all_rects:
+            if abs(rb.x - ra.x2) in allowed_gaps or abs(ra.x - rb.x2) in allowed_gaps:
+                overlap_y = min(ra.y2, rb.y2) - max(ra.y, rb.y)
+                if overlap_y > 0:
+                    total += overlap_y
+            if abs(rb.y - ra.y2) in allowed_gaps or abs(ra.y - rb.y2) in allowed_gaps:
+                overlap_x = min(ra.x2, rb.x2) - max(ra.x, rb.x)
+                if overlap_x > 0:
+                    total += overlap_x
+    return total
 
 
 def _touches_open_exterior(
@@ -358,12 +361,15 @@ def _touches_open_exterior(
     ext_t: int,
     open_sides: list[PlotSide],
 ) -> bool:
-    """True only if room clear boundary sits on a side listed in open_sides."""
+    """True only if any component rect of room sits on a side listed in open_sides."""
     tol = {0, ext_t}
     open_set = set(open_sides)
-    return (
-        (PlotSide.LEFT in open_set and room.x in tol)
-        or (PlotSide.RIGHT in open_set and (plot_w - room.x2) in tol)
-        or (PlotSide.REAR in open_set and room.y in tol)
-        or (PlotSide.FRONT in open_set and (plot_l - room.y2) in tol)
-    )
+    for rc in room.all_rects:
+        if (
+            (PlotSide.LEFT in open_set and rc.x in tol)
+            or (PlotSide.RIGHT in open_set and (plot_w - rc.x2) in tol)
+            or (PlotSide.REAR in open_set and rc.y in tol)
+            or (PlotSide.FRONT in open_set and (plot_l - rc.y2) in tol)
+        ):
+            return True
+    return False
