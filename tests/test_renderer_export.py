@@ -34,6 +34,7 @@ def test_svg_png_pdf_dxf_export(tmp_path: Path):
     assert "TEST FLOOR PLAN" in svg_text
     assert "MAIN GATE" in svg_text
     assert "RAMP" in svg_text
+    assert f'fill="{pipeline.rules_engine.catalog.style.wall_fill_color}" fill-rule="evenodd"' in svg_text
 
     # All export formats from the exact same finalized geometry model
     exported = pipeline.export_all(
