@@ -107,7 +107,7 @@ def build_door_symbols(
                         (cx1 + cx2) / 2.0,
                         (cy1 + cy2) / 2.0 - 4.0,
                         d.tag,
-                        font_size=7.0,
+                        font_size=st.stair_font_size,
                         fill=st.label_color,
                         bold=True,
                         layer="DOORS",
@@ -163,7 +163,7 @@ def build_door_symbols(
         )
         if show_tags and d.tag:
             out.append(
-                TextPrimitive(tag_x, tag_y, d.tag, font_size=6.5, fill=st.tag_color, bold=True, layer="DOORS")
+                TextPrimitive(tag_x, tag_y, d.tag, font_size=st.tag_font_size, fill=st.tag_color, bold=True, layer="DOORS")
             )
 
     return out
@@ -193,7 +193,7 @@ def build_window_symbols(
             out.append(LinePrimitive(x2, y1, x2, y2, stroke=st.window_jamb_color, stroke_width=st.window_stroke_width, layer="WINDOWS"))
             if show_tags:
                 tag_y = y1 - 4.0 if y1 <= 12.0 else y2 + 9.0
-                out.append(TextPrimitive((x1 + x2) / 2.0, tag_y, win.tag, font_size=6.5, fill=st.label_color, bold=True, layer="WINDOWS"))
+                out.append(TextPrimitive((x1 + x2) / 2.0, tag_y, win.tag, font_size=st.tag_font_size, fill=st.label_color, bold=True, layer="WINDOWS"))
         else:
             xm = (x1 + x2) / 2.0
             for x_line in (x1 + 1.0, xm, x2 - 1.0):
@@ -202,7 +202,7 @@ def build_window_symbols(
             out.append(LinePrimitive(x1, y2, x2, y2, stroke=st.window_jamb_color, stroke_width=st.window_stroke_width, layer="WINDOWS"))
             if show_tags:
                 tag_x = x1 - 7.0 if x1 <= 12.0 else x2 + 7.0
-                out.append(TextPrimitive(tag_x, (y1 + y2) / 2.0 + 2.0, win.tag, font_size=6.5, fill=st.label_color, bold=True, layer="WINDOWS"))
+                out.append(TextPrimitive(tag_x, (y1 + y2) / 2.0 + 2.0, win.tag, font_size=st.tag_font_size, fill=st.label_color, bold=True, layer="WINDOWS"))
 
     return out
 
@@ -239,7 +239,7 @@ def build_staircase_symbols(
             out.append(LinePrimitive(cx, y2 - 6.0, cx, y1 + 8.0, stroke=st.stair_arrow_color, stroke_width=0.8, layer="STAIRS"))
             out.append(LinePrimitive(cx - 4.0, y1 + 14.0, cx, y1 + 8.0, stroke=st.stair_arrow_color, stroke_width=0.8, layer="STAIRS"))
             out.append(LinePrimitive(cx + 4.0, y1 + 14.0, cx, y1 + 8.0, stroke=st.stair_arrow_color, stroke_width=0.8, layer="STAIRS"))
-            out.append(TextPrimitive(cx, y2 - 10.0, "UP", font_size=7.0, fill=st.label_color, bold=True, layer="STAIRS"))
+            out.append(TextPrimitive(cx, y2 - 10.0, st.stair_up_label, font_size=st.stair_font_size, fill=st.label_color, bold=True, layer="STAIRS"))
             continue
 
         # 2. Wide shallow staircase -> L-shaped horizontal + turn
@@ -254,7 +254,7 @@ def build_staircase_symbols(
             ym = (y1 + y2) / 2.0
             out.append(LinePrimitive(x1 + 6.0, ym, split_x + landing_w * 0.5, ym, stroke=st.stair_arrow_color, stroke_width=0.8, layer="STAIRS"))
             out.append(LinePrimitive(split_x + landing_w * 0.5, ym, split_x + landing_w * 0.5, y1 + 8.0, stroke=st.stair_arrow_color, stroke_width=0.8, layer="STAIRS"))
-            out.append(TextPrimitive(x1 + 14.0, ym - 4.0, "UP", font_size=7.0, fill=st.label_color, bold=True, layer="STAIRS"))
+            out.append(TextPrimitive(x1 + 14.0, ym - 4.0, st.stair_up_label, font_size=st.stair_font_size, fill=st.label_color, bold=True, layer="STAIRS"))
             continue
 
         # 3. Classic U-shaped dog-leg / winder staircase
@@ -282,7 +282,7 @@ def build_staircase_symbols(
         out.append(LinePrimitive(lx_mid, arrow_top, lx_mid, flight_bottom - 12.0, stroke=st.stair_arrow_color, stroke_width=0.8, layer="STAIRS"))
         out.append(LinePrimitive(lx_mid - 4.0, flight_bottom - 18.0, lx_mid, flight_bottom - 12.0, stroke=st.stair_arrow_color, stroke_width=0.8, layer="STAIRS"))
         out.append(LinePrimitive(lx_mid + 4.0, flight_bottom - 18.0, lx_mid, flight_bottom - 12.0, stroke=st.stair_arrow_color, stroke_width=0.8, layer="STAIRS"))
-        out.append(TextPrimitive(rx_mid, flight_bottom - 10.0, "UP", font_size=7.0, fill=st.label_color, bold=True, layer="STAIRS"))
+        out.append(TextPrimitive(rx_mid, flight_bottom - 10.0, st.stair_up_label, font_size=st.stair_font_size, fill=st.label_color, bold=True, layer="STAIRS"))
 
     return out
 
@@ -400,7 +400,7 @@ def build_extra_cad_symbols(
                 out.append(LinePrimitive(x1, y2, x2, y1, stroke=st.ots_cross_color, stroke_width=st.ots_cross_width, dasharray="4,4", layer="EXTRAS"))
 
     if geom.layout.title:
-        title_font = min(18.0, max(11.0, min(pw, pl) * 0.04))
+        title_font = min(st.title_font_max, max(st.title_font_min, min(pw, pl) * 0.04))
         out.append(
             TextPrimitive(
                 pw / 2.0,
@@ -416,12 +416,12 @@ def build_extra_cad_symbols(
     extra_footer_drop = _add_main_gate_and_ramp(geom, st, out)
 
     area_sqft = units_to_sqft(geom.layout.plot_width, geom.layout.plot_length)
-    footer_font = min(13.0, max(8.5, min(pw, pl) * 0.03))
+    footer_font = min(st.footer_font_max, max(st.footer_font_min, min(pw, pl) * 0.03))
     out.append(
         TextPrimitive(
             pw / 2.0,
             pl + st.footer_base_offset_inches + extra_footer_drop,
-            f"AREA = {area_sqft:.0f} SQFT  ({geom.layout.floor.upper()})",
+            st.area_footer_template.format(area_sqft=area_sqft, floor=geom.layout.floor.upper()),
             font_size=footer_font,
             fill=st.label_color,
             bold=True,

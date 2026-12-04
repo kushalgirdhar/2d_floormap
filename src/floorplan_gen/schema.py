@@ -132,6 +132,9 @@ class RelationshipTemplatesConfig(BaseModel):
         default_factory=lambda: {RoomType.TOILET: RoomType.BEDROOM}
     )
     attachments: dict[RoomType, AttachmentRule] = Field(default_factory=dict)
+    open_arch_child_parent_pairs: list[tuple[RoomType, RoomType]] = Field(
+        default_factory=lambda: [(RoomType.KITCHEN, RoomType.DINING_ROOM)]
+    )
     ventilation_pairs: list[tuple[RoomType, RoomType]] = Field(default_factory=list)
 
 
@@ -211,6 +214,9 @@ class SolverConfig(BaseModel):
     min_non_adjacent_gap_units: int = 144
     staircase_max_width: int = 264
     staircase_max_length: int = 288
+    trap_aspect_ratio_max: float = 4.0
+    min_aspect_ratio_floor: float = 2.0
+    void_shaping_max_passes: int = 4
     enable_void_shaping: bool = True
     min_extension_width_units: int = 72
     shape_flexible_room_types: list[RoomType] = Field(
@@ -222,6 +228,13 @@ class SolverConfig(BaseModel):
             RoomType.VERANDAH,
         ]
     )
+    wing_host_priority_types: list[RoomType] = Field(
+        default_factory=lambda: [
+            RoomType.PORCH,
+            RoomType.LOBBY,
+            RoomType.LIVING_ROOM,
+        ]
+    )
     open_stair_threshold_types: list[RoomType] = Field(
         default_factory=lambda: [
             RoomType.PORCH,
@@ -231,6 +244,9 @@ class SolverConfig(BaseModel):
     )
     front_open_room_types: list[RoomType] = Field(
         default_factory=lambda: [RoomType.PORCH, RoomType.VERANDAH, RoomType.BALCONY, RoomType.LAWN]
+    )
+    front_anchored_room_types: list[RoomType] = Field(
+        default_factory=lambda: [RoomType.PORCH]
     )
     expandable_room_types: list[RoomType] = Field(
         default_factory=lambda: [
@@ -295,8 +311,28 @@ class StyleConfig(BaseModel):
     dim_tick_inches: float = 4.0
     stair_tread_units: int = 20
     narrow_stair_threshold_inches: float = 66.0
+    stair_up_label: str = "UP"
+    stair_font_size: float = 7.0
+    tag_font_size: float = 6.5
     base_font_min: float = 5.5
     base_font_max: float = 11.5
+    title_font_min: float = 11.0
+    title_font_max: float = 18.0
+    footer_font_min: float = 8.5
+    footer_font_max: float = 13.0
+    area_footer_template: str = "AREA = {area_sqft:.0f} SQFT  ({floor})"
+    dxf_layer_colors: dict[str, int] = Field(
+        default_factory=lambda: {
+            "WALLS": 7,
+            "DOORS": 1,
+            "WINDOWS": 5,
+            "STAIRS": 7,
+            "DIMENSIONS": 3,
+            "LABELS": 7,
+            "EXTRAS": 8,
+            "SYMBOLS": 7,
+        }
+    )
     png_scale: float = 2.0
     show_main_gate: bool = True
     main_gate_room_priority: list[RoomType] = Field(

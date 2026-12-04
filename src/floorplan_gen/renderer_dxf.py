@@ -8,6 +8,7 @@ from pathlib import Path
 import ezdxf
 
 from floorplan_gen.geometry import GeometryArtifacts
+from floorplan_gen.schema import StyleConfig
 from floorplan_gen.symbols import (
     ArcPrimitive,
     LinePrimitive,
@@ -21,6 +22,9 @@ from floorplan_gen.units import units_to_inches
 class DXFRenderer:
     """Exports GeometryArtifacts and SymbolBundle to an AutoCAD R2010 DXF document."""
 
+    def __init__(self, style: StyleConfig | None = None) -> None:
+        self.style = style or StyleConfig()
+
     def build_document(
         self,
         artifacts: GeometryArtifacts,
@@ -29,20 +33,10 @@ class DXFRenderer:
         doc = ezdxf.new(dxfversion="R2010")
         msp = doc.modelspace()
         geom = artifacts.model
-        sym = symbols or build_all_symbols(geom)
+        sym = symbols or build_all_symbols(geom, style=self.style)
         pl = units_to_inches(geom.layout.plot_length)
 
-        layer_colors = {
-            "WALLS": 7,
-            "DOORS": 1,
-            "WINDOWS": 5,
-            "STAIRS": 7,
-            "DIMENSIONS": 3,
-            "LABELS": 7,
-            "EXTRAS": 8,
-            "SYMBOLS": 7,
-        }
-        for lname, color in layer_colors.items():
+        for lname, color in self.style.dxf_layer_colors.items():
             if lname not in doc.layers:
                 doc.layers.add(lname, color=color)
 
@@ -79,7 +73,7 @@ class DXFRenderer:
             + sym.dimensions
             + sym.labels
         ):
-            layer = prim.layer if prim.layer in layer_colors else "SYMBOLS"
+            layer = prim.layer if prim.layer in self.style.dxf_layer_colors else "SYMBOLS"
             if isinstance(prim, LinePrimitive):
                 msp.add_line(_pt(prim.x1, prim.y1), _pt(prim.x2, prim.y2), dxfattribs={"layer": layer})
             elif isinstance(prim, ArcPrimitive):

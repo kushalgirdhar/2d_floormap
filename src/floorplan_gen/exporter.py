@@ -48,7 +48,7 @@ class FloorPlanPipeline:
         self.solver = LayoutSolver(self.rules_engine, timeout_seconds=timeout_seconds)
         self.geometry_builder = GeometryBuilder(self.rules_engine)
         self.svg_renderer = SVGRenderer(style=style)
-        self.dxf_renderer = DXFRenderer()
+        self.dxf_renderer = DXFRenderer(style=style)
 
     def run(self, spec: PlotSpec, show_tags: bool = True) -> PipelineResult:
         """Execute all 9 pipeline stages; raise ValidationGateError on mandatory failure."""

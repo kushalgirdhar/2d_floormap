@@ -99,8 +99,9 @@ def build_spec_from_prompt(
     catalog: RoomCatalog | None = None,
 ) -> PlotSpec:
     """Create a validated PlotSpec solely from plot dimensions and room names."""
+    active_catalog = catalog or RoomCatalog.from_file()
     plot_w, plot_l = parse_plot_dimensions(plot_dimensions)
-    rooms = parse_room_names(rooms_text, catalog=catalog)
+    rooms = parse_room_names(rooms_text, catalog=active_catalog)
     sides = (
         [s if isinstance(s, PlotSide) else PlotSide(s.lower()) for s in open_sides]
         if open_sides is not None
@@ -113,6 +114,8 @@ def build_spec_from_prompt(
         length=plot_l,
         open_sides=sides,
         floor=floor,
+        external_wall_thickness=active_catalog.external_wall_thickness,
+        internal_wall_thickness=active_catalog.internal_wall_thickness,
         rooms=rooms,
         title=title or None,
     )

@@ -116,7 +116,11 @@ def _within_room_size_limits(
             cap = max(cfg.max_dimension, min_w, min_l)
             if cand_w > cap or cand_l > cap:
                 return False
-    ar_cap = 4.0 if allow_trap_relax else max(2.0, cfg.preferred_aspect_ratio_max)
+    ar_cap = (
+        scfg.trap_aspect_ratio_max
+        if allow_trap_relax
+        else max(scfg.min_aspect_ratio_floor, cfg.preferred_aspect_ratio_max)
+    )
     old_ratio = max(room.width / max(1, room.length), room.length / max(1, room.width))
     new_ratio = max(cand_w / max(1, cand_l), cand_l / max(1, cand_w))
     if new_ratio > max(ar_cap, old_ratio):
@@ -187,9 +191,10 @@ def _widen_rooms_flat(
 
     rooms_ordered = sorted(layout.rooms, key=_priority)
 
+    max_passes = max(1, scfg.void_shaping_max_passes)
     changed = True
     iters = 0
-    while changed and iters < 4:
+    while changed and iters < max_passes:
         changed = False
         iters += 1
         for room in rooms_ordered:
@@ -391,8 +396,16 @@ def _absorb_voids_into_wings(
 
     interior_poly = box(ext_t, ext_t, plot_w - ext_t, plot_l - ext_t)
 
+    wing_priority_types = set(scfg.wing_host_priority_types)
+    max_passes = max(1, scfg.void_shaping_max_passes)
+    open_arch_neighbors: dict[str, set[str]] = {}
+    for rel in layout.relationships:
+        if rel.relationship.value == "OPEN_ARCH_CONNECTION":
+            open_arch_neighbors.setdefault(rel.source, set()).add(rel.target)
+            open_arch_neighbors.setdefault(rel.target, set()).add(rel.source)
+
     # Iterate until no more adjacent void blocks can attach to a shape_flexible room
-    for _pass in range(4):
+    for _pass in range(max_passes):
         padded = [
             box(rc.x - int_t, rc.y - int_t, rc.x2 + int_t, rc.y2 + int_t)
             for r in layout.rooms
@@ -419,7 +432,15 @@ def _absorb_voids_into_wings(
                 if room.type not in flex_types:
                     continue
                 for hrc in room.all_rects:
-                    new_rects = _try_bridge_rect(hrc, vr, int_t, min_ext, layout, room.id)
+                    new_rects = _try_bridge_rect(
+                        hrc,
+                        vr,
+                        int_t,
+                        min_ext,
+                        layout,
+                        room.id,
+                        open_arch_neighbors.get(room.id, set()),
+                    )
                     if new_rects is None:
                         continue
                     # Score: prefer full-edge flush match, larger bridge span, hub/porch priority
@@ -432,7 +453,7 @@ def _absorb_voids_into_wings(
                         else 0,
                     )
                     full_flush = 1 if (span == vr.length or span == vr.width) else 0
-                    hub_pref = 2 if room.type in {RoomType.LOBBY, RoomType.LIVING_ROOM, RoomType.PORCH} else 1
+                    hub_pref = 2 if room.type in wing_priority_types else 1
                     score = (full_flush, hub_pref, span)
                     if best_candidate is None or score > best_candidate[0]:
                         best_candidate = (score, room, new_rects)
@@ -454,6 +475,7 @@ def _try_bridge_rect(
     min_ext: int,
     layout: SolvedLayout,
     host_id: str,
+    open_arch_ids: set[str] | None = None,
 ) -> list[RoomRect] | None:
     """Return bridge + void RoomRects if host_rc cleanly touches void_rc across int_t."""
     bridge: RoomRect | None = None
@@ -473,13 +495,15 @@ def _try_bridge_rect(
     if bridge is None:
         return None
 
-    # Verify the bridge strip never touches or overlaps another room's clear interior
+    # Verify the bridge strip never invades another room's interior or required internal wall thickness
     b_box = box(bridge.x, bridge.y, bridge.x2, bridge.y2)
+    open_set = open_arch_ids or set()
     for other in layout.rooms:
         if other.id == host_id:
             continue
+        pad = 0 if other.id in open_set else int_t
         for orc in other.all_rects:
-            if b_box.intersects(box(orc.x, orc.y, orc.x2, orc.y2)):
+            if b_box.overlaps(box(orc.x - pad, orc.y - pad, orc.x2 + pad, orc.y2 + pad)):
                 return None
 
     return [bridge, void_rc]

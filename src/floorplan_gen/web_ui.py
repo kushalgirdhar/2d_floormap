@@ -176,7 +176,7 @@ def export_plan_bytes(plan_id: str | None, fmt: str) -> tuple[bytes, str, str]:
         from io import StringIO
         from floorplan_gen.renderer_dxf import DXFRenderer
 
-        doc = DXFRenderer().build_document(result.artifacts, symbols=result.symbols)
+        doc = DXFRenderer(style=catalog.style).build_document(result.artifacts, symbols=result.symbols)
         buf = StringIO()
         doc.write(buf)
         return buf.getvalue().encode("utf-8"), "application/dxf", f"{stem}.dxf"

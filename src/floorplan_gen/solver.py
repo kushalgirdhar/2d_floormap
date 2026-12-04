@@ -344,14 +344,15 @@ class LayoutSolver:
                 lits.append(lit)
             return lits
 
-        # Entry porches must stay on front road (or an open exterior side), never sealed inside
+        front_anchored_types = set(scfg.front_anchored_room_types)
+        # Front-anchored spaces (e.g. entry porches) must stay on front road (or an open exterior side), never sealed inside
         for req in spec.rooms:
-            if req.type == RoomType.PORCH:
+            if req.type in front_anchored_types:
                 rv_p = rvars[req.id]
                 if PlotSide.FRONT in open_set:
                     model.Add(rv_p.y + rv_p.l >= plot_l - ext_t)
                 elif open_set:
-                    model.AddBoolOr(_open_side_touches(req.id, req.type, "porch_ext"))
+                    model.AddBoolOr(_open_side_touches(req.id, req.type, "front_anchor_ext"))
 
         vent_providers = [
             r.id for r in spec.rooms if catalog.get(r.type).provides_ventilation
@@ -649,7 +650,8 @@ class LayoutSolver:
             if catalog.get(r.type).requires_natural_light or catalog.get(r.type).requires_ventilation
         ]
         has_sky_open = any(catalog.get(r.type).is_open_to_sky for r in spec.rooms)
-        front_porches = [r for r in spec.rooms if r.type == RoomType.PORCH]
+        front_anchor_set = set(catalog.solver_config.front_anchored_room_types)
+        front_porches = [r for r in spec.rooms if r.type in front_anchor_set]
 
         def _min_edge(req) -> int:
             cfg = catalog.get(req.type)

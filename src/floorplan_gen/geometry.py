@@ -160,6 +160,16 @@ class GeometryBuilder:
             for w in walls
             if not w.is_dashed and w.thickness > 0
         ]
+        room_clear_cuts = [
+            box(
+                units_to_inches(rc.x),
+                units_to_inches(rc.y),
+                units_to_inches(rc.x2),
+                units_to_inches(rc.y2),
+            )
+            for r in layout_copy.rooms
+            for rc in r.all_rects
+        ]
 
         carved_polys: list[PolygonWithHoles] = []
         if wall_boxes:
@@ -180,7 +190,7 @@ class GeometryBuilder:
                     units_to_inches(win.y2),
                 )
                 for win in windows
-            ]
+            ] + room_clear_cuts
             if opening_cuts:
                 merged_walls = merged_walls.difference(unary_union(opening_cuts))
 
@@ -232,6 +242,8 @@ class GeometryBuilder:
         plot_w = layout.plot_width
         plot_l = layout.plot_length
         scfg = self.rules_engine.catalog.solver_config
+        threshold_t = max(1, self.rules_engine.catalog.open_threshold_thickness)
+        threshold_half = threshold_t // 2
         front_open_types = set(scfg.front_open_room_types)
         open_stair_types = set(scfg.open_stair_threshold_types)
 
@@ -252,6 +264,22 @@ class GeometryBuilder:
             is_dashed: bool = False,
         ) -> None:
             nonlocal wall_idx
+            if not is_dashed:
+                # Trim end-cap extensions cleanly so solid walls never protrude into another room's clear interior
+                for room in layout.rooms:
+                    for rc in room.all_rects:
+                        if orientation == "horizontal" and rc.y <= y1 and rc.y2 >= y2:
+                            if rc.x < x2 and rc.x2 > x1:
+                                if rc.x <= x1 < rc.x2:
+                                    x1 = rc.x2
+                                elif rc.x < x2 <= rc.x2:
+                                    x2 = rc.x
+                        elif orientation == "vertical" and rc.x <= x1 and rc.x2 >= x2:
+                            if rc.y < y2 and rc.y2 > y1:
+                                if rc.y <= y1 < rc.y2:
+                                    y1 = rc.y2
+                                elif rc.y < y2 <= rc.y2:
+                                    y2 = rc.y
             if x2 <= x1 or y2 <= y1:
                 return
             key = (orientation, x1, y1, x2, y2)
@@ -302,14 +330,16 @@ class GeometryBuilder:
                             wx1, wx2 = ls.fixed, rs.fixed
                             if wx2 == wx1 or open_stair:
                                 mid = (wx1 + wx2) // 2
+                                tx1 = mid - threshold_half
+                                tx2 = tx1 + threshold_t
                                 _add_wall(
                                     WallKind.OPEN_THRESHOLD,
                                     "vertical",
-                                    mid - 1,
+                                    tx1,
                                     oy1,
-                                    mid + 1,
+                                    tx2,
                                     oy2,
-                                    2,
+                                    threshold_t,
                                     [a.id, b.id],
                                     is_dashed=True,
                                 )
@@ -341,14 +371,16 @@ class GeometryBuilder:
                             wy1, wy2 = ts.fixed, bs.fixed
                             if wy2 == wy1 or open_stair:
                                 mid = (wy1 + wy2) // 2
+                                ty1 = mid - threshold_half
+                                ty2 = ty1 + threshold_t
                                 _add_wall(
                                     WallKind.OPEN_THRESHOLD,
                                     "horizontal",
                                     ox1,
-                                    mid - 1,
+                                    ty1,
                                     ox2,
-                                    mid + 1,
-                                    2,
+                                    ty2,
+                                    threshold_t,
                                     [a.id, b.id],
                                     is_dashed=True,
                                 )
@@ -482,17 +514,17 @@ class GeometryBuilder:
                             ext_t,
                             [r.id],
                             exterior_side=PlotSide.FRONT,
-                            is_dashed=(r.type == RoomType.PORCH),
+                            is_dashed=is_open_front,
                         )
                     elif seg.fixed == plot_l:
                         _add_wall(
                             WallKind.OPEN_THRESHOLD,
                             "horizontal",
                             seg.start,
-                            plot_l - 2,
+                            max(0, plot_l - threshold_t),
                             seg.end,
                             plot_l,
-                            2,
+                            threshold_t,
                             [r.id],
                             exterior_side=PlotSide.FRONT,
                             is_dashed=True,
@@ -784,8 +816,9 @@ def _shared_contact_on_wall(
             low_f, high_f = min(sa.fixed, sb.fixed), max(sa.fixed, sb.fixed)
             if high_f - low_f > int_t:
                 continue
+            open_thresh_tol = max(1, (w.thickness + 1) // 2)
             matches_thickness = (w_t1 <= low_f and high_f <= w_t2) or (
-                w.kind == WallKind.OPEN_THRESHOLD and (low_f - 1) <= w_t1 and w_t2 <= (high_f + 1)
+                w.kind == WallKind.OPEN_THRESHOLD and (low_f - open_thresh_tol) <= w_t1 and w_t2 <= (high_f + open_thresh_tol)
             )
             if not matches_thickness:
                 continue
@@ -860,7 +893,9 @@ def _uncovered_spans(
     for w in walls:
         if orientation == "vertical":
             if w.orientation == "vertical":
-                w_cov_t = (w.x1 <= t1 and w.x2 >= t2) or (w.kind == WallKind.OPEN_THRESHOLD and t1 <= w.x1 <= t2)
+                w_cov_t = (w.x1 <= t1 and w.x2 >= t2) or (
+                    w.kind == WallKind.OPEN_THRESHOLD and w.x1 <= t2 and w.x2 >= t1
+                )
                 if w_cov_t and w.y2 > span_start and w.y1 < span_end:
                     s, e = max(span_start, w.y1), min(span_end, w.y2)
                     covered.append((s, e))
@@ -870,7 +905,9 @@ def _uncovered_spans(
                 covered.append((max(span_start, w.y1), min(span_end, w.y2)))
         else:
             if w.orientation == "horizontal":
-                w_cov_t = (w.y1 <= t1 and w.y2 >= t2) or (w.kind == WallKind.OPEN_THRESHOLD and t1 <= w.y1 <= t2)
+                w_cov_t = (w.y1 <= t1 and w.y2 >= t2) or (
+                    w.kind == WallKind.OPEN_THRESHOLD and w.y1 <= t2 and w.y2 >= t1
+                )
                 if w_cov_t and w.x2 > span_start and w.x1 < span_end:
                     s, e = max(span_start, w.x1), min(span_end, w.x2)
                     covered.append((s, e))
