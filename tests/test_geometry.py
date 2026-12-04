@@ -7,14 +7,17 @@ from floorplan_gen.rules import ArchitecturalRulesEngine
 from floorplan_gen.schema import (
     DoorOpening,
     PlotSide,
+    PlotSpec,
     RelationshipRule,
     RelationshipType,
     RoomCategory,
+    RoomRequirement,
     RoomType,
     SolvedLayout,
     SolvedRoom,
     WallKind,
 )
+from floorplan_gen.shaping import shape_layout_voids
 from floorplan_gen.units import feet_to_units
 from floorplan_gen.validation import ValidationGateError, validate_geometry_gate
 
@@ -219,3 +222,98 @@ def test_geometry_gate_rejects_unplaced_mandatory_door():
     with pytest.raises(ValidationGateError) as exc:
         validate_geometry_gate(artifacts.model)
     assert any(e.code == "MISSING_MANDATORY_DOOR" for e in exc.value.report.errors)
+
+
+def test_l_shape_void_absorption_and_open_stair_threshold():
+    """Verify Porch absorbs >=3' staircase corner into L-shape while DRG stays rectangular."""
+    engine = ArchitecturalRulesEngine()
+    # 25' x 30' plot (600 x 720):
+    # DRG.ROOM at top (18..582, 18..288) -> core width leaves no top void
+    # PORCH at bottom-left (18..400, 297..702) -> leaves 173x192 corner void above STAIRCASE
+    # STAIRCASE at bottom-right (409..582, 498..702) -> height=204 leaves 192 (8'-0" >= 3'-0") void above
+    spec = PlotSpec(
+        id="lshape_test",
+        width=feet_to_units(25),
+        length=feet_to_units(30),
+        open_sides=[PlotSide.FRONT],
+        rooms=[
+            RoomRequirement(id="drawing_room", type=RoomType.DRAWING_ROOM),
+            RoomRequirement(id="porch", type=RoomType.PORCH),
+            RoomRequirement(id="staircase", type=RoomType.STAIRCASE),
+        ],
+    )
+    layout = SolvedLayout(
+        plot_width=spec.width,
+        plot_length=spec.length,
+        open_sides=[PlotSide.FRONT],
+        external_wall_thickness=18,
+        internal_wall_thickness=9,
+        rooms=[
+            SolvedRoom(
+                id="drawing_room",
+                type=RoomType.DRAWING_ROOM,
+                category=RoomCategory.ENCLOSED,
+                label="DRG.ROOM\n23'-6\"X11'-3\"",
+                x=18,
+                y=18,
+                width=564,
+                length=270,
+            ),
+            SolvedRoom(
+                id="porch",
+                type=RoomType.PORCH,
+                category=RoomCategory.OPEN,
+                label="PORCH\n15'-11\"X16'-10½\"",
+                x=18,
+                y=297,
+                width=382,
+                length=405,
+            ),
+            SolvedRoom(
+                id="staircase",
+                type=RoomType.STAIRCASE,
+                category=RoomCategory.CIRCULATION,
+                label="STAIRCASE\n7'-2½\"X8'-6\"",
+                x=409,
+                y=498,
+                width=173,
+                length=204,
+            ),
+        ],
+        relationships=[
+            RelationshipRule(
+                source="porch",
+                target="drawing_room",
+                relationship=RelationshipType.DOOR_CONNECTION,
+            ),
+            RelationshipRule(
+                source="porch",
+                target="staircase",
+                relationship=RelationshipType.OPEN_ARCH_CONNECTION,
+            ),
+        ],
+    )
+
+    shaped = shape_layout_voids(spec, layout, engine)
+    porch = next(r for r in shaped.rooms if r.id == "porch")
+    drg = next(r for r in shaped.rooms if r.id == "drawing_room")
+
+    # Drawing room is NOT allowed to L-shape; Porch absorbs the void into L-wings while keeping core label
+    assert len(drg.all_rects) == 1
+    assert len(porch.all_rects) >= 2
+    assert porch.label == "PORCH\n15'-11\"X16'-10½\""
+
+    artifacts = GeometryBuilder(engine).build(shaped)
+    report = validate_geometry_gate(artifacts.model)
+    assert report.is_valid
+    # L-shaped porch polygon has more than 5 vertices (rectangle = 5 closed coords)
+    assert len(artifacts.room_polygons["porch"]) > 5
+
+    # Walls between Porch and Staircase use dashed OPEN_THRESHOLD (Option A)
+    stair_porch_walls = [
+        w
+        for w in artifacts.model.walls
+        if set(w.room_ids) == {"porch", "staircase"}
+    ]
+    assert len(stair_porch_walls) >= 2
+    assert all(w.kind == WallKind.OPEN_THRESHOLD and w.is_dashed for w in stair_porch_walls)

@@ -144,3 +144,40 @@ def test_tight_plot_option_b_fallback_warns_when_separation_impossible():
     report = engine.validate_solved_layout(spec, layout)
     assert report.is_valid
     assert any(w.code == "SAME_TYPE_SHARED_WALL" for w in report.warnings)
+
+
+def test_large_plots_fill_space_without_dead_voids_between_toilets():
+    from floorplan_gen.input_parser import build_spec_from_prompt
+    from floorplan_gen.rules.engine import _shared_wall_span
+
+    engine = ArchitecturalRulesEngine()
+    min_gap = engine.catalog.solver_config.min_non_adjacent_gap_units
+    cases = [
+        ("40x50", "2 bedrooms, kitchen, drawing room, 2 toilets, store, ots, staircase, porch"),
+        ("40x60", "bedroom, drawing room, kitchen, 2 toilets, ots, store, staircase, porch"),
+    ]
+    for plot_str, rooms_str in cases:
+        spec = build_spec_from_prompt(plot_str, rooms_str, open_sides=["front"])
+        topo, _ = TopologyBuilder(engine).build(spec)
+        layout = LayoutSolver(engine, timeout_seconds=12.0).solve(spec, topo)
+        report = engine.validate_solved_layout(spec, layout)
+        assert report.is_valid, (plot_str, [e.message for e in report.errors])
+        assert not any(w.code == "SAME_TYPE_SHARED_WALL" for w in report.warnings), plot_str
+
+        by_id = {r.id: r for r in layout.rooms}
+        t1, t2 = by_id["toilet_1"], by_id["toilet_2"]
+        assert _shared_wall_span(t1, t2, layout.internal_wall_thickness) == 0
+
+        # If two toilets share an axis band, their separation must accommodate a real room (>= min_gap)
+        y_overlap = min(t1.y + t1.length, t2.y + t2.length) - max(t1.y, t2.y)
+        x_overlap = min(t1.x + t1.width, t2.x + t2.width) - max(t1.x, t2.x)
+        if y_overlap > 0:
+            x_gap = max(t2.x - (t1.x + t1.width), t1.x - (t2.x + t2.width))
+            assert x_gap >= min_gap, f"{plot_str}: narrow trapped X gap {x_gap} < {min_gap}"
+        if x_overlap > 0:
+            y_gap = max(t2.y - (t1.y + t1.length), t1.y - (t2.y + t2.length))
+            assert y_gap >= min_gap, f"{plot_str}: narrow trapped Y gap {y_gap} < {min_gap}"
+
+        # Total room area should fill the plot without unutilized exterior notches or dead voids
+        fill_ratio = sum(r.width * r.length for r in layout.rooms) / (spec.width * spec.length)
+        assert fill_ratio >= 0.85, f"{plot_str}: low plot utilization {fill_ratio:.3f}"
