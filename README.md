@@ -8,13 +8,16 @@ Built purely with **computational geometry, constraint programming, graph topolo
 
 ## Key Features
 
-- **Plot + Room Names Mode:** Pass only `"25x50"` and `"2 bedrooms, kitchen, drawing room, lobby, 2 toilets, store, ots, staircase, porch"` to synthesize a complete layout automatically.
+- **Plot + Room Names Mode:** Pass only `"40x50"` and `"2 bedrooms, kitchen, drawing room, 2 toilets, store, ots, staircase, porch"` to synthesize a complete layout automatically.
 - **Half-Inch Integer Source Model:** `1 unit = 0.5 inch` (`24 units/ft`) eliminates floating-point drift across solver constraints, `clear_internal` room dimensions, and `4.5"`/`9"` walls.
-- **Centralized Architectural Rules Engine:** Configurable room catalog (`enclosed`, `open`, `circulation`), 5 typed relationships (`DOOR_CONNECTION`, `OPEN_ARCH_CONNECTION`, `ADJACENCY`, `WINDOW_CONNECTION`, `VENTILATION_CONNECTION`), soft/mandatory zoning, and ventilation validation.
-- **Strict Pipeline Separation:** Layout solving (`OR-Tools`), topology (`NetworkX`), geometry (`Shapely`), symbols, SVG/DXF rendering (`drawsvg` / `ezdxf` consuming the unified `SymbolBundle`), and multi-format export (`CairoSVG`) are strictly decoupled.
-- **Zero-Hardcoding Config (`configs/default_rules.json`):** Room catalog, aliases, relationship templates, zone bands, opening/door tags, solver weights/sizes, rendering styles, and Web UI presets are all driven by config.
-- **Party-Wall / `open_sides` Compliance:** Defaults to `["front"]` (typical Indian row-house plot; overridable via `--open-sides` or UI checkboxes) so windows/ventilators are never placed on neighbor party walls.
-- **Interactive Local Web UI:** Built-in browser studio (`scripts/run_ui.py`) for testing layouts, inspecting room schedules, and downloading `PNG`, `SVG`, `PDF`, and `DXF` with isolated per-plan export caching.
+- **Centralized Architectural Rules Engine:** Configurable catalog of **20 room types** (`enclosed`, `open`, `circulation`), **5 typed relationships** (`DOOR_CONNECTION`, `OPEN_ARCH_CONNECTION`, `ADJACENCY`, `WINDOW_CONNECTION`, `VENTILATION_CONNECTION`), centered `HALL` primary hub priority, **Option A** wet-room separation (`Bedroom ↔ Toilet` shared wall without adjacent toilets), and plain-English imperial errors/warnings.
+- **Universal Void Shaping & L-Shaped Rooms (`shaping.py`):** 3-pass post-solve geometry pass: flattens narrow `< 3'-0"` slivers (`min_extension_width_units`), expands `O.T.S.` lightwells, absorbs usable `>= 3'-0"` corner voids into L-shaped/stepped `RoomRect` wings for allowed spaces (`hall`, `lobby`, `living_room`, `porch`, `lawn`, `verandah`) while labeling the primary core rectangle, and seals remaining trapped pockets.
+- **Open Staircase Porch/Hall Integration:** Automatically converts shared brick walls between `STAIRCASE` and `open_stair_threshold_types` (`porch`, `lobby`, `living_room`) into dashed `OPEN_THRESHOLD` openings.
+- **CAD Visual Polish:** Solid black filled internal & external walls (`wall_fill_color: "#000000"`), double-leaf inward **Main Gate + driveway `RAMP UP`**, `O.T.S.` lightwell diagonals, smart gate-clear porch labels, and `AREA = ... SQFT` footer across `SVG`, `PNG`, `PDF`, and `DXF`.
+- **Strict Pipeline Separation & Determinism:** Layout solving (`OR-Tools`, `num_search_workers: 1`), void shaping (`shaping.py`), topology (`NetworkX`), polygon geometry (`Shapely`), symbols, SVG/DXF rendering (`drawsvg` / `ezdxf` consuming the unified `SymbolBundle`), and multi-format export (`CairoSVG`) are strictly decoupled.
+- **Zero-Hardcoding Config (`configs/default_rules.json`):** Room catalog (`max_dimension` caps, aspect ratios, zones), aliases, relationship templates, zone bands, opening/door tags, solver weights/sizes (`sqft_var` area rewards, `min_non_adjacent_gap_units: 144`), rendering styles, and Web UI presets are all driven by config.
+- **Party-Wall / `open_sides` Compliance:** Defaults to `["front"]` (typical Indian row-house plot; overridable via `--open-sides` or UI checkboxes) so windows/ventilators are never placed on neighbor party walls, emitting non-blocking advisory warnings when interior plots lack exterior walls (`enforce_window_constraints: false`).
+- **Interactive Local Web UI & Dataset Tooling:** Built-in browser studio (`scripts/run_ui.py`) for testing layouts, inspecting room schedules, and downloading `PNG`, `SVG`, `PDF`, and `DXF` with isolated per-`plan_id` export caching, plus dataset auditing via `scripts/label_dataset.py`.
 
 ---
 
@@ -66,14 +69,20 @@ python scripts/generate.py --interactive
 
 ### 4. Launch the Web Testing UI
 ```bash
-python scripts/run_ui.py
+python scripts/run_ui.py --port 8000
 ```
-Open **`http://127.0.0.1:8000`** in your browser.
+Open **`http://127.0.0.1:8000`** in your browser *(if port `8000` is already in use, check with `ss -tulpn | grep 8000` or pass `--port 8001`)*.
 
-### 5. Run Tests
+### 5. Audit Dataset Entries (Optional)
+```bash
+python scripts/label_dataset.py --dry-run
+```
+
+### 6. Run Tests
 ```bash
 pytest -v
 ```
+*(Runs all **43 tests** across 10 test modules.)*
 
 ---
 
@@ -81,24 +90,27 @@ pytest -v
 
 ```text
 ├── .github/workflows/ci.yml         # GitHub Actions pytest CI
-├── configs/default_rules.json       # Configurable room catalog & wall/opening defaults
+├── configs/default_rules.json       # Configurable room catalog, solver weights, style & UI defaults
+├── dataset_518.json                 # Annotated residential reference dataset
 ├── scripts/
-│   ├── generate.py                  # CLI (prompt, dataset ID, interactive)
-│   └── run_ui.py                    # Local Web UI server
+│   ├── generate.py                  # CLI (--plot/--rooms, --id, --interactive, --open-sides, --flex)
+│   ├── label_dataset.py             # Stages 1-3 dataset validator/labeler (--dataset, --dry-run)
+│   └── run_ui.py                    # Local Web UI server (--host, --port)
 ├── src/floorplan_gen/
 │   ├── units.py                     # Half-inch integer measurement utilities
-│   ├── schema.py                    # Pydantic models
+│   ├── schema.py                    # Pydantic models (incl. RoomRect, SolvedRoom.rects, StyleConfig)
 │   ├── rules/                       # Architectural Rules Engine (catalog, relationships, zoning, engine)
 │   ├── topology.py                  # NetworkX reachability & ventilation graph
 │   ├── solver.py                    # OR-Tools CP-SAT layout solver
+│   ├── shaping.py                   # 3-pass sliver flattening & L-shaped wing void absorption
 │   ├── validation.py                # Layout & Geometry validation gates
-│   ├── geometry.py                  # Shapely wall network & opening cutouts
-│   ├── symbols.py                   # CAD symbols (doors, windows, stairs, dimensions, labels)
-│   ├── renderer_svg.py              # Passive SVG renderer
+│   ├── geometry.py                  # Shapely polygon walls, open thresholds, & opening cutouts
+│   ├── symbols.py                   # CAD symbols (doors, windows, stairs, main gate + ramp, dims, labels)
+│   ├── renderer_svg.py              # Passive SVG renderer (black/configurable wall fills & thresholds)
 │   ├── renderer_dxf.py              # DXF CAD exporter
 │   ├── exporter.py                  # 9-stage pipeline & SVG/PNG/PDF/DXF exporter
 │   ├── input_parser.py              # Plot + room-names prompt parser
 │   ├── dataset_adapter.py           # Dataset JSON -> PlotSpec adapter
-│   └── web_ui.py                    # Local HTTP Web UI & API
-└── tests/                           # Unit, integration (25x50), prompt, and Web UI tests
+│   └── web_ui.py                    # Local HTTP Web UI & API (/api/config, /api/generate, /api/export)
+└── tests/                           # 43 unit, geometry/L-shape, solver, integration, prompt, & Web UI tests
 ```
