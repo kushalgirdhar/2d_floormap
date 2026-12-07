@@ -225,19 +225,15 @@ def test_geometry_gate_rejects_unplaced_mandatory_door():
 
 
 def test_l_shape_void_absorption_and_open_stair_threshold():
-    """Verify Porch absorbs >=3' staircase corner into L-shape while DRG stays rectangular."""
+    """Verify Porch absorbs >=3' staircase corner into L-shape while Bedroom stays rectangular."""
     engine = ArchitecturalRulesEngine()
-    # 25' x 30' plot (600 x 720):
-    # DRG.ROOM at top (18..582, 18..288) -> core width leaves no top void
-    # PORCH at bottom-left (18..400, 297..702) -> leaves 173x192 corner void above STAIRCASE
-    # STAIRCASE at bottom-right (409..582, 498..702) -> height=204 leaves 192 (8'-0" >= 3'-0") void above
     spec = PlotSpec(
         id="lshape_test",
         width=feet_to_units(25),
         length=feet_to_units(30),
         open_sides=[PlotSide.FRONT],
         rooms=[
-            RoomRequirement(id="drawing_room", type=RoomType.DRAWING_ROOM),
+            RoomRequirement(id="bedroom_1", type=RoomType.BEDROOM),
             RoomRequirement(id="porch", type=RoomType.PORCH),
             RoomRequirement(id="staircase", type=RoomType.STAIRCASE),
         ],
@@ -250,10 +246,10 @@ def test_l_shape_void_absorption_and_open_stair_threshold():
         internal_wall_thickness=9,
         rooms=[
             SolvedRoom(
-                id="drawing_room",
-                type=RoomType.DRAWING_ROOM,
+                id="bedroom_1",
+                type=RoomType.BEDROOM,
                 category=RoomCategory.ENCLOSED,
-                label="DRG.ROOM\n23'-6\"X11'-3\"",
+                label="BED ROOM\n23'-6\"X11'-3\"",
                 x=18,
                 y=18,
                 width=564,
@@ -283,7 +279,7 @@ def test_l_shape_void_absorption_and_open_stair_threshold():
         relationships=[
             RelationshipRule(
                 source="porch",
-                target="drawing_room",
+                target="bedroom_1",
                 relationship=RelationshipType.DOOR_CONNECTION,
             ),
             RelationshipRule(
@@ -296,10 +292,10 @@ def test_l_shape_void_absorption_and_open_stair_threshold():
 
     shaped = shape_layout_voids(spec, layout, engine)
     porch = next(r for r in shaped.rooms if r.id == "porch")
-    drg = next(r for r in shaped.rooms if r.id == "drawing_room")
+    bed = next(r for r in shaped.rooms if r.id == "bedroom_1")
 
-    # Drawing room is NOT allowed to L-shape; Porch absorbs the void into L-wings while keeping core label
-    assert len(drg.all_rects) == 1
+    # Bedroom is NOT allowed to L-shape; Porch absorbs the void into L-wings while keeping core label
+    assert len(bed.all_rects) == 1
     assert len(porch.all_rects) >= 2
     assert porch.label == "PORCH\n15'-11\"X16'-10½\""
 
@@ -320,7 +316,7 @@ def test_l_shape_void_absorption_and_open_stair_threshold():
 
 
 def test_zero_gap_open_stair_side_has_no_black_wall_or_corner_stub():
-    """Zero-gap Staircase<->Verandah edge emits only dashed OPEN_THRESHOLD and trims front wall flush."""
+    """Zero-gap Staircase<->Porch edge emits only dashed OPEN_THRESHOLD and trims front wall flush."""
     from shapely.geometry import Polygon, box as sbox
     from floorplan_gen.units import units_to_inches
 
@@ -343,10 +339,10 @@ def test_zero_gap_open_stair_side_has_no_black_wall_or_corner_stub():
                 length=240,
             ),
             SolvedRoom(
-                id="verandah",
-                type=RoomType.VERANDAH,
+                id="porch",
+                type=RoomType.PORCH,
                 category=RoomCategory.OPEN,
-                label="VERANDHA",
+                label="PORCH",
                 x=210,  # Zero-gap flush right edge of staircase (18 + 192 = 210)
                 y=462,
                 width=372,
@@ -355,7 +351,7 @@ def test_zero_gap_open_stair_side_has_no_black_wall_or_corner_stub():
         ],
         relationships=[
             RelationshipRule(
-                source="verandah",
+                source="porch",
                 target="staircase",
                 relationship=RelationshipType.OPEN_ARCH_CONNECTION,
                 mandatory=True,
@@ -364,7 +360,7 @@ def test_zero_gap_open_stair_side_has_no_black_wall_or_corner_stub():
     )
     artifacts = GeometryBuilder(engine).build(layout)
 
-    # 1. No solid internal wall along x=210 between staircase and verandah
+    # 1. No solid internal wall along x=210 between staircase and porch
     solid_at_open_side = [
         w
         for w in artifacts.model.walls
@@ -372,17 +368,17 @@ def test_zero_gap_open_stair_side_has_no_black_wall_or_corner_stub():
     ]
     assert solid_at_open_side == []
     assert any(
-        w.kind == WallKind.OPEN_THRESHOLD and w.is_dashed and set(w.room_ids) == {"staircase", "verandah"}
+        w.kind == WallKind.OPEN_THRESHOLD and w.is_dashed and set(w.room_ids) == {"staircase", "porch"}
         for w in artifacts.model.walls
     )
 
-    # 2. Front external wall under staircase stops flush at x=210 (zero stub inside verandah)
+    # 2. Front external wall under staircase stops flush at x=210 (zero stub inside porch)
     front_stair_walls = [
         w for w in artifacts.model.walls if w.kind == WallKind.EXTERNAL and w.exterior_side == PlotSide.FRONT
     ]
     assert all(w.x2 <= 210 for w in front_stair_walls)
 
-    ver_box = sbox(units_to_inches(210), units_to_inches(462), units_to_inches(582), units_to_inches(720))
+    porch_box = sbox(units_to_inches(210), units_to_inches(462), units_to_inches(582), units_to_inches(720))
     for poly in artifacts.wall_solid_polygons:
         sp = Polygon(poly.exterior, poly.interiors)
-        assert sp.intersection(ver_box).area < 1e-4
+        assert sp.intersection(porch_box).area < 1e-4

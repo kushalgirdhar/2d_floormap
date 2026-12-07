@@ -22,7 +22,7 @@ def main() -> None:
     parser.add_argument("--plot", help="Plot dimensions, e.g. '25x50' or \"30'-0\\\" x 40'-0\\\"\"")
     parser.add_argument(
         "--rooms",
-        help="Comma-separated room names, e.g. '2 bedrooms, kitchen, drawing room, lobby, 2 toilets, porch, staircase'",
+        help="Comma-separated room names, e.g. '2 bedrooms, kitchen, living room, lobby, 2 toilets, porch, stairs'",
     )
     parser.add_argument(
         "--open-sides",
@@ -42,7 +42,7 @@ def main() -> None:
 
     if args.interactive:
         plot_in = input("Enter plot dimensions (e.g. 25x50): ").strip()
-        rooms_in = input("Enter rooms (e.g. 2 bedrooms, kitchen, drawing room, lobby, 2 toilets, porch): ").strip()
+        rooms_in = input("Enter rooms (e.g. 2 bedrooms, kitchen, living room, lobby, 2 toilets, porch): ").strip()
         sides_raw = input("Open sides [comma/space-separated front,rear,left,right; default front]: ").strip()
         open_sides = [s.strip() for s in sides_raw.replace(",", " ").split() if s.strip()] or ["front"]
         spec = build_spec_from_prompt(plot_in, rooms_in, open_sides=open_sides, spec_id=args.name)

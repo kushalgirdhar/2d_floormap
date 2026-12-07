@@ -14,7 +14,7 @@ def test_parse_plot_and_room_names():
     assert parse_plot_dimensions("25x50") == (feet_to_units(25), feet_to_units(50))
     assert parse_plot_dimensions("30'-0\" x 40'-0\"") == (feet_to_units(30), feet_to_units(40))
 
-    rooms = parse_room_names("2 bedrooms, kitchen, drawing room, lobby, 2 toilets, store, ots, staircase, porch")
+    rooms = parse_room_names("2 bedrooms, kitchen, living room, lobby, 2 toilets, store, ots, stairs, porch")
     assert len(rooms) == 11
     assert [r.type for r in rooms].count(RoomType.BEDROOM) == 2
     assert [r.type for r in rooms].count(RoomType.TOILET) == 2
@@ -27,7 +27,7 @@ def test_parse_plot_and_room_names():
 def test_generate_from_plot_and_room_names_only(tmp_path: Path):
     spec = build_spec_from_prompt(
         plot_dimensions="25x50",
-        rooms_text="2 bedrooms, kitchen, drawing room, lobby, 2 toilets, store, ots, staircase, porch",
+        rooms_text="2 bedrooms, kitchen, living room, lobby, 2 toilets, store, ots, stairs, porch",
         spec_id="prompt_25x50",
     )
     assert spec.open_sides == [PlotSide.FRONT]

@@ -21,11 +21,55 @@ from floorplan_gen.schema import (
     RoomType,
     SolvedLayout,
     SolvedRoom,
+    StyleConfig,
     WallKind,
     WallSegment,
     WindowOpening,
 )
-from floorplan_gen.units import units_to_inches
+from floorplan_gen.units import UNITS_PER_INCH, units_to_inches
+
+
+def select_main_gate_span_units(
+    layout: SolvedLayout,
+    st: StyleConfig,
+) -> tuple[SolvedRoom, int, int, int, int] | None:
+    """Resolve front Main Gate host room and (gx1_u, gx2_u, gate_w_u, pillar_u) in half-inch units.
+
+    Only rooms matching `st.main_gate_room_priority` (e.g. porch -> lobby -> living_room)
+    on the front edge may host the Main Gate; private/service rooms are never selected.
+    """
+    if not st.show_main_gate or not layout.rooms:
+        return None
+    if layout.open_sides and PlotSide.FRONT not in set(layout.open_sides):
+        return None
+
+    front_threshold = layout.plot_length - layout.external_wall_thickness
+    front_rooms = [r for r in layout.rooms if r.y2 >= front_threshold]
+    if not front_rooms:
+        return None
+
+    gate_room: SolvedRoom | None = None
+    for rtype in st.main_gate_room_priority:
+        cand = [r for r in front_rooms if r.type == rtype]
+        if cand:
+            gate_room = max(cand, key=lambda r: r.width)
+            break
+    if gate_room is None:
+        return None
+
+    room_w_u = gate_room.x2 - gate_room.x
+    pillar_u = min(
+        int(round(st.main_gate_pillar_inches * UNITS_PER_INCH)),
+        max(3 * UNITS_PER_INCH, int(round(room_w_u * 0.08))),
+    )
+    inner_u = max(12 * UNITS_PER_INCH, room_w_u - 2 * pillar_u)
+    max_w_u = int(round(st.main_gate_max_width_inches * UNITS_PER_INCH))
+    min_w_u = int(round(st.main_gate_min_width_inches * UNITS_PER_INCH))
+    gate_w_u = min(max_w_u, max(min(inner_u, min_w_u), inner_u))
+    mid_x_u = (gate_room.x + gate_room.x2) // 2
+    gx1_u = mid_x_u - gate_w_u // 2
+    gx2_u = gx1_u + gate_w_u
+    return gate_room, gx1_u, gx2_u, gate_w_u, pillar_u
 
 
 @dataclass
@@ -191,6 +235,19 @@ class GeometryBuilder:
                 )
                 for win in windows
             ] + room_clear_cuts
+            gate_info = select_main_gate_span_units(layout_copy, self.rules_engine.catalog.style)
+            front_open_types = set(self.rules_engine.catalog.solver_config.front_open_room_types)
+            if gate_info is not None:
+                gate_room, gx1_u, gx2_u, _, _ = gate_info
+                if gate_room.type not in front_open_types:
+                    opening_cuts.append(
+                        box(
+                            units_to_inches(gx1_u),
+                            units_to_inches(layout_copy.plot_length - layout_copy.external_wall_thickness),
+                            units_to_inches(gx2_u),
+                            units_to_inches(layout_copy.plot_length),
+                        )
+                    )
             if opening_cuts:
                 merged_walls = merged_walls.difference(unary_union(opening_cuts))
 
@@ -699,6 +756,24 @@ class GeometryBuilder:
             used_spans.setdefault(d.wall_id, []).append(
                 (d.position_along_wall, d.position_along_wall + d.width)
             )
+        gate_info = select_main_gate_span_units(layout, catalog.style)
+        front_open_types = set(catalog.solver_config.front_open_room_types)
+        if gate_info is not None:
+            gate_room, gx1_u, gx2_u, _, _ = gate_info
+            if gate_room.type not in front_open_types:
+                for w in walls:
+                    if (
+                        w.orientation == "horizontal"
+                        and w.kind == WallKind.EXTERNAL
+                        and w.exterior_side == PlotSide.FRONT
+                        and gate_room.id in w.room_ids
+                        and w.x1 < gx2_u
+                        and w.x2 > gx1_u
+                    ):
+                        rel_s = max(0, gx1_u - w.x1 - ocfg.door_jamb_margin)
+                        rel_e = min(w.x2 - w.x1, gx2_u - w.x1 + ocfg.door_jamb_margin)
+                        if rel_e > rel_s:
+                            used_spans.setdefault(w.id, []).append((rel_s, rel_e))
 
         windows: list[WindowOpening] = []
         unplaced_required: list[str] = []

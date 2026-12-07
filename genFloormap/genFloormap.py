@@ -37,7 +37,7 @@ def _split_input_text(raw_input: str) -> tuple[str, str]:
     if not match:
         raise ValueError(
             f"Could not parse --input {raw_input!r}. Start with plot dimensions followed by rooms, "
-            "e.g.: --input \"20x30 2 bedrooms, kitchen, drawing room, 2 toilets, store, ots, staircase, porch\""
+            "e.g.: --input \"20x30 2 bedrooms, kitchen, living room, 2 toilets, store, ots, stairs, porch\""
         )
     return match.group("plot").strip(), match.group("rooms").strip()
 
@@ -71,7 +71,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--input",
         dest="input_text",
         default=None,
-        help="Combined plot dimensions and rooms, e.g. \"20x30 2 bedrooms, kitchen, drawing room, 2 toilets, store, ots, staircase, porch\"",
+        help="Combined plot dimensions and rooms, e.g. \"20x30 2 bedrooms, kitchen, living room, 2 toilets, store, ots, stairs, porch\"",
     )
     parser.add_argument(
         "--output",
@@ -150,7 +150,7 @@ def main(argv: list[str] | None = None) -> int:
         return _emit_error(
             "ArgumentError",
             "Provide both --input and --output, e.g.: "
-            "python genFloormap.py --input \"20x30 2 bedrooms, kitchen, drawing room, 2 toilets, store, ots, staircase, porch\" --output \"/path/to/save_folder\"",
+            "python genFloormap.py --input \"20x30 2 bedrooms, kitchen, living room, 2 toilets, store, ots, stairs, porch\" --output \"/path/to/save_folder\"",
         )
 
     try:

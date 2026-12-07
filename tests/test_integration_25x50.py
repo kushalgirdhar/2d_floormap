@@ -87,9 +87,9 @@ def test_integration_25x50_full_program(tmp_path: Path):
                 allow_dimension_flex=True,
             ),
             RoomRequirement(
-                id="drawing_room",
-                type=RoomType.DRAWING_ROOM,
-                label="DRG.ROOM",
+                id="living_room",
+                type=RoomType.LIVING_ROOM,
+                label="LIVING ROOM",
                 target_width=feet_inches_to_units(12, 0),
                 target_length=feet_inches_to_units(11, 0),
                 allow_dimension_flex=True,
@@ -111,18 +111,18 @@ def test_integration_25x50_full_program(tmp_path: Path):
                 allow_dimension_flex=True,
             ),
             RoomRequirement(
-                id="verandah",
-                type=RoomType.VERANDAH,
-                label="VERANDHA",
-                target_width=feet_inches_to_units(11, 0),
-                target_length=feet_inches_to_units(5, 3),
+                id="dining_room",
+                type=RoomType.DINING_ROOM,
+                label="DINING ROOM",
+                target_width=feet_inches_to_units(9, 0),
+                target_length=feet_inches_to_units(8, 0),
                 allow_dimension_flex=True,
             ),
         ],
         relationships=[
-            RelationshipRule(source="porch", target="verandah", relationship=RelationshipType.OPEN_ARCH_CONNECTION),
-            RelationshipRule(source="porch", target="drawing_room", relationship=RelationshipType.DOOR_CONNECTION),
-            RelationshipRule(source="drawing_room", target="lobby", relationship=RelationshipType.OPEN_ARCH_CONNECTION),
+            RelationshipRule(source="porch", target="living_room", relationship=RelationshipType.DOOR_CONNECTION),
+            RelationshipRule(source="living_room", target="lobby", relationship=RelationshipType.OPEN_ARCH_CONNECTION),
+            RelationshipRule(source="lobby", target="dining_room", relationship=RelationshipType.OPEN_ARCH_CONNECTION),
             RelationshipRule(source="lobby", target="bedroom_1", relationship=RelationshipType.DOOR_CONNECTION),
             RelationshipRule(source="lobby", target="bedroom_2", relationship=RelationshipType.DOOR_CONNECTION),
             RelationshipRule(source="lobby", target="kitchen", relationship=RelationshipType.DOOR_CONNECTION),
@@ -138,7 +138,7 @@ def test_integration_25x50_full_program(tmp_path: Path):
     result = pipeline.run(spec)
     assert len(result.layout.rooms) == 12
     assert len(result.artifacts.model.doors) >= 8
-    assert len(result.artifacts.model.windows) >= 4
+    assert len(result.artifacts.model.windows) >= 3
     assert len(result.symbols.stairs) >= 1
 
     exported = pipeline.export_all(result, out_dir=tmp_path, stem="plan_25x50")

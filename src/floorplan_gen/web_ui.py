@@ -56,8 +56,8 @@ def get_ui_config_payload() -> dict[str, Any]:
     return {
         "ok": True,
         "dataset_available": dataset_available,
-        "prompt_presets": [p.model_dump(mode="json") for p in catalog.ui.prompt_presets],
-        "dataset_preset_ids": list(catalog.ui.dataset_preset_ids) if dataset_available else [],
+        "prompt_presets": [],
+        "dataset_preset_ids": [],
     }
 
 
@@ -100,7 +100,7 @@ def generate_plan_payload(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]
                 catalog=catalog,
             )
 
-        pipeline = FloorPlanPipeline(timeout_seconds=catalog.ui.timeout_seconds)
+        pipeline = FloorPlanPipeline(timeout_seconds=catalog.solver_config.timeout_seconds)
         result = pipeline.run(spec, show_tags=show_tags)
         plan_id = _store_plan_result(result)
 
@@ -376,24 +376,21 @@ _HTML_PAGE = """<!DOCTYPE html>
       </div>
 
       <label for="roomsInput">Room Names (comma-separated)</label>
-      <textarea id="roomsInput">2 bedrooms, kitchen, drawing room, lobby, 2 toilets, store, ots, staircase, porch</textarea>
+      <textarea id="roomsInput">2 bedrooms, kitchen, living room, lobby, 2 toilets, store, ots, stairs, porch</textarea>
 
       <label>Click to Append Room</label>
       <div class="chips">
         <button class="chip" onclick="addRoom('bedroom')">+ Bedroom</button>
         <button class="chip" onclick="addRoom('kitchen')">+ Kitchen</button>
-        <button class="chip" onclick="addRoom('drawing room')">+ Drg.Room</button>
+        <button class="chip" onclick="addRoom('living room')">+ Living Room</button>
+        <button class="chip" onclick="addRoom('dining room')">+ Dining Room</button>
         <button class="chip" onclick="addRoom('lobby')">+ Lobby</button>
-        <button class="chip" onclick="addRoom('hall')">+ Hall</button>
-        <button class="chip" onclick="addRoom('dining')">+ Dining</button>
         <button class="chip" onclick="addRoom('toilet')">+ Toilet</button>
-        <button class="chip" onclick="addRoom('bath')">+ Bath</button>
         <button class="chip" onclick="addRoom('store')">+ Store</button>
         <button class="chip" onclick="addRoom('pooja')">+ Pooja</button>
         <button class="chip" onclick="addRoom('ots')">+ O.T.S.</button>
         <button class="chip" onclick="addRoom('porch')">+ Porch</button>
-        <button class="chip" onclick="addRoom('verandah')">+ Verandah</button>
-        <button class="chip" onclick="addRoom('staircase')">+ Staircase</button>
+        <button class="chip" onclick="addRoom('stairs')">+ Stairs</button>
       </div>
 
       <div class="checks">

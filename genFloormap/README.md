@@ -34,10 +34,10 @@ Provide both `--input` (plot dimensions followed by room list) and `--output` (t
 ### Basic CLI Usage
 ```bash
 # Save into a folder (auto-named <plot>_<timestamp>_<id>.png + .json inside /path/to/save_folder):
-python genFloormap.py --input "20x30 2 bedrooms, kitchen, drawing room, 2 toilets, store, ots, staircase, porch" --output "/path/to/save_folder"
+python genFloormap.py --input "20x30 2 bedrooms, kitchen, living room, 2 toilets, store, ots, stairs, porch" --output "/path/to/save_folder"
 
 # Save with an explicit filename (/path/to/save_folder/plan_20x30.png + .json):
-python genFloormap.py --input "20x30 2 bedrooms, kitchen, drawing room, 2 toilets, store, ots, staircase, porch" --output "/path/to/save_folder/plan_20x30.png"
+python genFloormap.py --input "20x30 2 bedrooms, kitchen, living room, 2 toilets, store, ots, stairs, porch" --output "/path/to/save_folder/plan_20x30.png"
 ```
 
 ### Optional Flags
@@ -54,7 +54,7 @@ python genFloormap.py --input "20x30 2 bedrooms, kitchen, drawing room, 2 toilet
 
 Example with options:
 ```bash
-python genFloormap.py --input "40x60 2 bedrooms, drawing room, kitchen, 2 toilets, ots, store, staircase, porch" \
+python genFloormap.py --input "40x60 2 bedrooms, dining room, living room, kitchen, 2 toilets, pooja, ots, store, stairs, lobby, porch" \
   --output "/path/to/save_folder" \
   --open-sides front rear \
   --formats png svg pdf \

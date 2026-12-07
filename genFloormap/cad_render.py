@@ -28,6 +28,7 @@ from models import (
     WallKind,
     WallSegment,
     WindowOpening,
+    UNITS_PER_INCH,
     format_imperial,
     units_to_inches,
     units_to_sqft,
@@ -36,6 +37,49 @@ from models import (
 )
 from rules import ArchitecturalRulesEngine
 from solver import LayoutSolver, TopologyBuilder, TopologyPlan
+
+
+def select_main_gate_span_units(
+    layout: SolvedLayout,
+    st: StyleConfig,
+) -> tuple[SolvedRoom, int, int, int, int] | None:
+    """Resolve front Main Gate host room and (gx1_u, gx2_u, gate_w_u, pillar_u) in half-inch units.
+
+    Only rooms matching `st.main_gate_room_priority` (e.g. porch -> lobby -> living_room)
+    on the front edge may host the Main Gate; private/service rooms are never selected.
+    """
+    if not st.show_main_gate or not layout.rooms:
+        return None
+    if layout.open_sides and PlotSide.FRONT not in set(layout.open_sides):
+        return None
+
+    front_threshold = layout.plot_length - layout.external_wall_thickness
+    front_rooms = [r for r in layout.rooms if r.y2 >= front_threshold]
+    if not front_rooms:
+        return None
+
+    gate_room: SolvedRoom | None = None
+    for rtype in st.main_gate_room_priority:
+        cand = [r for r in front_rooms if r.type == rtype]
+        if cand:
+            gate_room = max(cand, key=lambda r: r.width)
+            break
+    if gate_room is None:
+        return None
+
+    room_w_u = gate_room.x2 - gate_room.x
+    pillar_u = min(
+        int(round(st.main_gate_pillar_inches * UNITS_PER_INCH)),
+        max(3 * UNITS_PER_INCH, int(round(room_w_u * 0.08))),
+    )
+    inner_u = max(12 * UNITS_PER_INCH, room_w_u - 2 * pillar_u)
+    max_w_u = int(round(st.main_gate_max_width_inches * UNITS_PER_INCH))
+    min_w_u = int(round(st.main_gate_min_width_inches * UNITS_PER_INCH))
+    gate_w_u = min(max_w_u, max(min(inner_u, min_w_u), inner_u))
+    mid_x_u = (gate_room.x + gate_room.x2) // 2
+    gx1_u = mid_x_u - gate_w_u // 2
+    gx2_u = gx1_u + gate_w_u
+    return gate_room, gx1_u, gx2_u, gate_w_u, pillar_u
 
 
 # ==============================================================================
@@ -205,6 +249,19 @@ class GeometryBuilder:
                 )
                 for win in windows
             ] + room_clear_cuts
+            gate_info = select_main_gate_span_units(layout_copy, self.rules_engine.catalog.style)
+            front_open_types = set(self.rules_engine.catalog.solver_config.front_open_room_types)
+            if gate_info is not None:
+                gate_room, gx1_u, gx2_u, _, _ = gate_info
+                if gate_room.type not in front_open_types:
+                    opening_cuts.append(
+                        box(
+                            units_to_inches(gx1_u),
+                            units_to_inches(layout_copy.plot_length - layout_copy.external_wall_thickness),
+                            units_to_inches(gx2_u),
+                            units_to_inches(layout_copy.plot_length),
+                        )
+                    )
             if opening_cuts:
                 merged_walls = merged_walls.difference(unary_union(opening_cuts))
 
@@ -713,6 +770,24 @@ class GeometryBuilder:
             used_spans.setdefault(d.wall_id, []).append(
                 (d.position_along_wall, d.position_along_wall + d.width)
             )
+        gate_info = select_main_gate_span_units(layout, catalog.style)
+        front_open_types = set(catalog.solver_config.front_open_room_types)
+        if gate_info is not None:
+            gate_room, gx1_u, gx2_u, _, _ = gate_info
+            if gate_room.type not in front_open_types:
+                for w in walls:
+                    if (
+                        w.orientation == "horizontal"
+                        and w.kind == WallKind.EXTERNAL
+                        and w.exterior_side == PlotSide.FRONT
+                        and gate_room.id in w.room_ids
+                        and w.x1 < gx2_u
+                        and w.x2 > gx1_u
+                    ):
+                        rel_s = max(0, gx1_u - w.x1 - ocfg.door_jamb_margin)
+                        rel_e = min(w.x2 - w.x1, gx2_u - w.x1 + ocfg.door_jamb_margin)
+                        if rel_e > rel_s:
+                            used_spans.setdefault(w.id, []).append((rel_s, rel_e))
 
         windows: list[WindowOpening] = []
         unplaced_required: list[str] = []
@@ -1392,38 +1467,23 @@ def build_extra_cad_symbols(
 def _select_main_gate_geometry(
     geom: GeometryModel,
     st: StyleConfig,
-) -> tuple[SolvedRoom, float, float, float, float, float] | None:
-    """Resolve front Main Gate room and (gx1, gx2, gy, gate_w, leaf_len) in inches."""
-    if not st.show_main_gate or not geom.layout.rooms:
+) -> tuple[SolvedRoom, float, float, float, float, float, float] | None:
+    """Resolve front Main Gate room and (gx1, gx2, gy, gate_w, leaf_len, pillar) in inches."""
+    gate_units = select_main_gate_span_units(geom.layout, st)
+    if gate_units is None:
         return None
-
-    layout = geom.layout
-    pl = units_to_inches(layout.plot_length)
-    front_threshold = layout.plot_length - layout.external_wall_thickness
-    front_rooms = [r for r in layout.rooms if r.y2 >= front_threshold]
-    if not front_rooms:
-        max_y2 = max(r.y2 for r in layout.rooms)
-        front_rooms = [r for r in layout.rooms if r.y2 == max_y2]
-
-    gate_room: SolvedRoom | None = None
-    for rtype in st.main_gate_room_priority:
-        cand = [r for r in front_rooms if r.type == rtype]
-        if cand:
-            gate_room = max(cand, key=lambda r: r.width)
-            break
-    if gate_room is None:
-        gate_room = max(front_rooms, key=lambda r: r.width)
-
-    rx1 = units_to_inches(gate_room.x)
-    rx2 = units_to_inches(gate_room.x2)
-    room_w = rx2 - rx1
-    pillar = min(st.main_gate_pillar_inches, max(3.0, room_w * 0.08))
-    inner_avail = max(12.0, room_w - 2.0 * pillar)
-    gate_w = min(st.main_gate_max_width_inches, max(min(inner_avail, st.main_gate_min_width_inches), inner_avail))
-    mid_x = (rx1 + rx2) / 2.0
-    gx1 = mid_x - gate_w / 2.0
-    gx2 = mid_x + gate_w / 2.0
-    return gate_room, gx1, gx2, pl, gate_w, gate_w / 2.0
+    gate_room, gx1_u, gx2_u, gate_w_u, pillar_u = gate_units
+    pl = units_to_inches(geom.layout.plot_length)
+    gate_w = units_to_inches(gate_w_u)
+    return (
+        gate_room,
+        units_to_inches(gx1_u),
+        units_to_inches(gx2_u),
+        pl,
+        gate_w,
+        gate_w / 2.0,
+        units_to_inches(pillar_u),
+    )
 
 
 def _add_main_gate_and_ramp(
@@ -1436,11 +1496,9 @@ def _add_main_gate_and_ramp(
     if gate_geom is None:
         return 0.0
 
-    gate_room, gx1, gx2, gy, gate_w, leaf_len = gate_geom
+    gate_room, gx1, gx2, gy, gate_w, leaf_len, pillar = gate_geom
     rx1 = units_to_inches(gate_room.x)
     rx2 = units_to_inches(gate_room.x2)
-    room_w = rx2 - rx1
-    pillar = min(st.main_gate_pillar_inches, max(3.0, room_w * 0.08))
     mid_x = (gx1 + gx2) / 2.0
 
     # Gate pillars at jambs

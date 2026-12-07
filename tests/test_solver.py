@@ -107,7 +107,7 @@ def test_same_type_wet_rooms_never_share_wall_and_toilet_touches_bedroom():
     engine = ArchitecturalRulesEngine()
     spec = build_spec_from_prompt(
         "25x50",
-        "2 bedrooms, kitchen, drawing room, lobby, 2 toilets, store, ots, staircase, porch",
+        "2 bedrooms, kitchen, living room, lobby, 2 toilets, store, ots, stairs, porch",
         open_sides=["front"],
     )
     topo, _ = TopologyBuilder(engine).build(spec)
@@ -153,8 +153,8 @@ def test_large_plots_fill_space_without_dead_voids_between_toilets():
     engine = ArchitecturalRulesEngine()
     min_gap = engine.catalog.solver_config.min_non_adjacent_gap_units
     cases = [
-        ("40x50", "2 bedrooms, kitchen, drawing room, 2 toilets, store, ots, staircase, porch"),
-        ("40x60", "bedroom, drawing room, kitchen, 2 toilets, ots, store, staircase, porch"),
+        ("40x50", "2 bedrooms, kitchen, living room, 2 toilets, store, ots, stairs, porch"),
+        ("40x60", "bedroom, living room, kitchen, 2 toilets, ots, store, stairs, porch"),
     ]
     for plot_str, rooms_str in cases:
         spec = build_spec_from_prompt(plot_str, rooms_str, open_sides=["front"])

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from floorplan_gen.geometry import select_main_gate_span_units
 from floorplan_gen.schema import (
     DoorOpening,
     GeometryModel,
@@ -434,38 +435,23 @@ def build_extra_cad_symbols(
 def _select_main_gate_geometry(
     geom: GeometryModel,
     st: StyleConfig,
-) -> tuple[SolvedRoom, float, float, float, float, float] | None:
-    """Resolve front Main Gate room and (gx1, gx2, gy, gate_w, leaf_len) in inches."""
-    if not st.show_main_gate or not geom.layout.rooms:
+) -> tuple[SolvedRoom, float, float, float, float, float, float] | None:
+    """Resolve front Main Gate room and (gx1, gx2, gy, gate_w, leaf_len, pillar) in inches."""
+    gate_units = select_main_gate_span_units(geom.layout, st)
+    if gate_units is None:
         return None
-
-    layout = geom.layout
-    pl = units_to_inches(layout.plot_length)
-    front_threshold = layout.plot_length - layout.external_wall_thickness
-    front_rooms = [r for r in layout.rooms if r.y2 >= front_threshold]
-    if not front_rooms:
-        max_y2 = max(r.y2 for r in layout.rooms)
-        front_rooms = [r for r in layout.rooms if r.y2 == max_y2]
-
-    gate_room: SolvedRoom | None = None
-    for rtype in st.main_gate_room_priority:
-        cand = [r for r in front_rooms if r.type == rtype]
-        if cand:
-            gate_room = max(cand, key=lambda r: r.width)
-            break
-    if gate_room is None:
-        gate_room = max(front_rooms, key=lambda r: r.width)
-
-    rx1 = units_to_inches(gate_room.x)
-    rx2 = units_to_inches(gate_room.x2)
-    room_w = rx2 - rx1
-    pillar = min(st.main_gate_pillar_inches, max(3.0, room_w * 0.08))
-    inner_avail = max(12.0, room_w - 2.0 * pillar)
-    gate_w = min(st.main_gate_max_width_inches, max(min(inner_avail, st.main_gate_min_width_inches), inner_avail))
-    mid_x = (rx1 + rx2) / 2.0
-    gx1 = mid_x - gate_w / 2.0
-    gx2 = mid_x + gate_w / 2.0
-    return gate_room, gx1, gx2, pl, gate_w, gate_w / 2.0
+    gate_room, gx1_u, gx2_u, gate_w_u, pillar_u = gate_units
+    pl = units_to_inches(geom.layout.plot_length)
+    gate_w = units_to_inches(gate_w_u)
+    return (
+        gate_room,
+        units_to_inches(gx1_u),
+        units_to_inches(gx2_u),
+        pl,
+        gate_w,
+        gate_w / 2.0,
+        units_to_inches(pillar_u),
+    )
 
 
 def _add_main_gate_and_ramp(
@@ -478,11 +464,9 @@ def _add_main_gate_and_ramp(
     if gate_geom is None:
         return 0.0
 
-    gate_room, gx1, gx2, gy, gate_w, leaf_len = gate_geom
+    gate_room, gx1, gx2, gy, gate_w, leaf_len, pillar = gate_geom
     rx1 = units_to_inches(gate_room.x)
     rx2 = units_to_inches(gate_room.x2)
-    room_w = rx2 - rx1
-    pillar = min(st.main_gate_pillar_inches, max(3.0, room_w * 0.08))
     mid_x = (gx1 + gx2) / 2.0
 
     # Gate pillars at jambs

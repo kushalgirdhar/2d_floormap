@@ -16,24 +16,15 @@ class RoomCategory(str, Enum):
 
 class RoomType(str, Enum):
     BEDROOM = "bedroom"
+    PORCH = "porch"
     KITCHEN = "kitchen"
-    DRAWING_ROOM = "drawing_room"
     LIVING_ROOM = "living_room"
     DINING_ROOM = "dining_room"
     STORE = "store"
     TOILET = "toilet"
-    BATHROOM = "bathroom"
     PUJA = "puja"
-    WARDROBE = "wardrobe"
-    STUDY = "study"
     OTS = "ots"
-    PORCH = "porch"
-    VERANDAH = "verandah"
-    BALCONY = "balcony"
-    UTILITY = "utility"
-    LAWN = "lawn"
     LOBBY = "lobby"
-    CORRIDOR = "corridor"
     STAIRCASE = "staircase"
 
 
@@ -111,18 +102,17 @@ class AttachmentRule(BaseModel):
 
 
 class RelationshipTemplatesConfig(BaseModel):
-    entrance_types: list[RoomType] = Field(default_factory=lambda: [RoomType.PORCH, RoomType.VERANDAH])
-    reception_types: list[RoomType] = Field(default_factory=lambda: [RoomType.DRAWING_ROOM])
+    entrance_types: list[RoomType] = Field(default_factory=lambda: [RoomType.PORCH])
+    reception_types: list[RoomType] = Field(default_factory=list)
     hub_types: list[RoomType] = Field(
-        default_factory=lambda: [RoomType.LOBBY, RoomType.LIVING_ROOM, RoomType.DINING_ROOM, RoomType.CORRIDOR]
+        default_factory=lambda: [RoomType.LOBBY, RoomType.LIVING_ROOM, RoomType.DINING_ROOM]
     )
     primary_hub_labels: list[str] = Field(
-        default_factory=lambda: ["HALL", "LIVING ROOM", "FAMILY ROOM"]
+        default_factory=lambda: ["LOBBY", "LIVING ROOM"]
     )
     non_adjacent_same_types: list[RoomType] = Field(
         default_factory=lambda: [
             RoomType.TOILET,
-            RoomType.BATHROOM,
             RoomType.PUJA,
             RoomType.KITCHEN,
             RoomType.STORE,
@@ -176,7 +166,7 @@ class OpeningsConfig(BaseModel):
         ]
     )
     ventilator_room_types: list[RoomType] = Field(
-        default_factory=lambda: [RoomType.TOILET, RoomType.BATHROOM]
+        default_factory=lambda: [RoomType.TOILET]
     )
     kitchen_window_tag: str = "KW"
     default_window_tag: str = "W"
@@ -188,17 +178,17 @@ class SolverWeightsConfig(BaseModel):
     rotation_penalty: int = 20
     flex_target_deviation: int = 4
     auto_target_deviation: int = 2
-    zone_miss_penalty: int = 400
+    zone_miss_penalty: int = 1200
     preferred_rel_penalty: int = 80
     space_fill_reward: int = 24
     secondary_space_fill_reward: int = 20
     ots_space_fill_reward: int = 6
     zone_anchor_weight: int = 2
     flush_edge_reward: int = 18
-    ventilation_miss_penalty: int = 300
+    ventilation_miss_penalty: int = 1200
     center_hub_weight: int = 3
-    same_type_touch_penalty: int = 2000
-    wall_partner_miss_penalty: int = 1500
+    same_type_touch_penalty: int = 5000
+    wall_partner_miss_penalty: int = 3500
 
 
 class SolverConfig(BaseModel):
@@ -224,8 +214,6 @@ class SolverConfig(BaseModel):
             RoomType.LOBBY,
             RoomType.LIVING_ROOM,
             RoomType.PORCH,
-            RoomType.LAWN,
-            RoomType.VERANDAH,
         ]
     )
     wing_host_priority_types: list[RoomType] = Field(
@@ -243,33 +231,26 @@ class SolverConfig(BaseModel):
         ]
     )
     front_open_room_types: list[RoomType] = Field(
-        default_factory=lambda: [RoomType.PORCH, RoomType.VERANDAH, RoomType.BALCONY, RoomType.LAWN]
+        default_factory=lambda: [RoomType.PORCH]
     )
     front_anchored_room_types: list[RoomType] = Field(
-        default_factory=lambda: [RoomType.PORCH]
+        default_factory=lambda: [RoomType.PORCH, RoomType.LOBBY, RoomType.LIVING_ROOM]
     )
     expandable_room_types: list[RoomType] = Field(
         default_factory=lambda: [
             RoomType.LOBBY,
             RoomType.LIVING_ROOM,
-            RoomType.DRAWING_ROOM,
             RoomType.DINING_ROOM,
             RoomType.BEDROOM,
             RoomType.KITCHEN,
-            RoomType.STUDY,
             RoomType.PORCH,
-            RoomType.VERANDAH,
         ]
     )
     secondary_expandable_room_types: list[RoomType] = Field(
         default_factory=lambda: [
             RoomType.TOILET,
-            RoomType.BATHROOM,
             RoomType.STORE,
             RoomType.PUJA,
-            RoomType.UTILITY,
-            RoomType.WARDROBE,
-            RoomType.CORRIDOR,
         ]
     )
     default_proportional_sizes: dict[RoomType, tuple[int, int]] = Field(default_factory=dict)
@@ -338,9 +319,6 @@ class StyleConfig(BaseModel):
     main_gate_room_priority: list[RoomType] = Field(
         default_factory=lambda: [
             RoomType.PORCH,
-            RoomType.VERANDAH,
-            RoomType.LAWN,
-            RoomType.DRAWING_ROOM,
             RoomType.LOBBY,
             RoomType.LIVING_ROOM,
         ]
@@ -358,19 +336,6 @@ class StyleConfig(BaseModel):
     main_gate_ramp_label: str = "RAMP UP"
     footer_base_offset_inches: float = 24.0
     footer_gate_clearance_inches: float = 28.0
-
-
-class UIPreset(BaseModel):
-    label: str
-    plot: str
-    rooms: str
-    open_sides: list[PlotSide] = Field(default_factory=lambda: [PlotSide.FRONT])
-
-
-class UIConfig(BaseModel):
-    timeout_seconds: float = 12.0
-    prompt_presets: list[UIPreset] = Field(default_factory=list)
-    dataset_preset_ids: list[str] = Field(default_factory=lambda: ["378", "477", "511"])
 
 
 class RoomRequirement(BaseModel):

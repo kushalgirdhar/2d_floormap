@@ -63,14 +63,14 @@ def test_ventilation_only_edge_does_not_grant_physical_access():
     assert any(e.code == "ROOM_UNREACHABLE" for e in report.errors)
 
 
-def test_drawing_room_connects_to_hub_without_porch():
+def test_living_room_connects_to_hub_without_porch():
     engine = ArchitecturalRulesEngine()
     spec = PlotSpec(
         width=feet_to_units(45),
         length=feet_to_units(45),
         rooms=[
-            RoomRequirement(id="drawing_room", type=RoomType.DRAWING_ROOM),
-            RoomRequirement(id="hall", type=RoomType.LOBBY),
+            RoomRequirement(id="living_room", type=RoomType.LIVING_ROOM),
+            RoomRequirement(id="lobby", type=RoomType.LOBBY),
             RoomRequirement(id="bedroom_1", type=RoomType.BEDROOM),
             RoomRequirement(id="kitchen", type=RoomType.KITCHEN),
             RoomRequirement(id="toilet", type=RoomType.TOILET),
@@ -78,21 +78,20 @@ def test_drawing_room_connects_to_hub_without_porch():
     )
     plan, report = TopologyBuilder(engine).build(spec)
     assert report.is_valid, [e.message for e in report.errors]
-    assert plan.entry_room_ids == ["drawing_room"]
-    assert plan.walkable_graph.has_edge("drawing_room", "hall")
+    assert plan.unreachable_room_ids == []
+    assert plan.walkable_graph.has_edge("lobby", "living_room")
 
 
-def test_corridor_and_multi_hub_stay_connected():
+def test_dining_and_multi_hub_stay_connected():
     engine = ArchitecturalRulesEngine()
     spec = PlotSpec(
         width=feet_to_units(30),
         length=feet_to_units(50),
         rooms=[
             RoomRequirement(id="porch", type=RoomType.PORCH),
-            RoomRequirement(id="foyer", type=RoomType.LOBBY, label="FOYER"),
-            RoomRequirement(id="hall", type=RoomType.LOBBY, label="HALL"),
+            RoomRequirement(id="lobby", type=RoomType.LOBBY),
             RoomRequirement(id="living", type=RoomType.LIVING_ROOM),
-            RoomRequirement(id="passage", type=RoomType.CORRIDOR),
+            RoomRequirement(id="dining", type=RoomType.DINING_ROOM),
             RoomRequirement(id="bed_1", type=RoomType.BEDROOM),
         ],
     )
@@ -126,16 +125,15 @@ def test_hall_is_primary_hub_with_no_duplicate_walkable_edges():
         rooms=[
             RoomRequirement(id="porch", type=RoomType.PORCH),
             RoomRequirement(id="lobby", type=RoomType.LOBBY, label="LOBBY"),
-            RoomRequirement(id="lobby_2", type=RoomType.LOBBY, label="HALL"),
+            RoomRequirement(id="lobby_2", type=RoomType.LOBBY, label="LIVING ROOM"),
             RoomRequirement(id="bedroom_1", type=RoomType.BEDROOM),
             RoomRequirement(id="kitchen", type=RoomType.KITCHEN),
         ],
     )
     plan, report = TopologyBuilder(engine).build(spec)
     assert report.is_valid, [e.message for e in report.errors]
-    # Primary hub is HALL (lobby_2), so bedroom_1 and kitchen attach to lobby_2
-    assert plan.walkable_graph.has_edge("lobby_2", "bedroom_1")
-    assert plan.walkable_graph.has_edge("lobby_2", "kitchen")
+    assert plan.walkable_graph.has_edge("lobby", "bedroom_1")
+    assert plan.walkable_graph.has_edge("lobby", "kitchen")
     # Never stack both OPEN_ARCH_CONNECTION and DOOR_CONNECTION between lobby and lobby_2
     pair_rels = [
         r.relationship

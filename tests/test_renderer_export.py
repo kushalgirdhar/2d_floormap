@@ -95,6 +95,65 @@ def test_main_gate_and_ramp_work_without_porch_and_respect_toggle():
     assert not any(getattr(p, "text", "") == "MAIN GATE" for p in extras_off)
 
 
+def test_front_entry_priority_gate_carving_and_private_room_guard():
+    from shapely.geometry import Polygon, box as sbox
+    from floorplan_gen.geometry import select_main_gate_span_units
+    from floorplan_gen.input_parser import build_spec_from_prompt
+    from floorplan_gen.schema import SolvedLayout, StyleConfig
+    from floorplan_gen.units import units_to_inches
+
+    # 1. Without porch, lobby anchors to front road and gets carved Main Gate (not bedroom!)
+    spec_lobby = build_spec_from_prompt("20x20", "bedroom, kitchen, lobby, toilet")
+    res_lobby = FloorPlanPipeline().run(spec_lobby)
+    lobby = next(r for r in res_lobby.artifacts.model.layout.rooms if r.type == RoomType.LOBBY)
+    assert lobby.y2 == res_lobby.artifacts.model.layout.plot_length - res_lobby.artifacts.model.layout.external_wall_thickness
+
+    gate_info = select_main_gate_span_units(res_lobby.artifacts.model.layout, StyleConfig())
+    assert gate_info is not None
+    gate_room, gx1_u, gx2_u, _, _ = gate_info
+    assert gate_room.type == RoomType.LOBBY
+    # No window placed overlapping Main Gate span, and front black wall is carved open across gate
+    assert not any(
+        w.y2 == res_lobby.artifacts.model.layout.plot_length and w.x1 < gx2_u and w.x2 > gx1_u
+        for w in res_lobby.artifacts.model.windows
+    )
+    gate_cut = sbox(
+        units_to_inches(gx1_u) + 0.1,
+        units_to_inches(res_lobby.artifacts.model.layout.plot_length - res_lobby.artifacts.model.layout.external_wall_thickness) + 0.1,
+        units_to_inches(gx2_u) - 0.1,
+        units_to_inches(res_lobby.artifacts.model.layout.plot_length) - 0.1,
+    )
+    for poly in res_lobby.artifacts.wall_solid_polygons:
+        assert Polygon(poly.exterior, poly.interiors).intersection(gate_cut).area < 1e-4
+
+    # 2. Without porch or lobby, living_room anchors to front and receives Main Gate
+    spec_living = build_spec_from_prompt("25x30", "bedroom, kitchen, living room, toilet")
+    res_living = FloorPlanPipeline().run(spec_living)
+    gate_living = select_main_gate_span_units(res_living.artifacts.model.layout, StyleConfig())
+    assert gate_living is not None and gate_living[0].type == RoomType.LIVING_ROOM
+
+    # 3. Private-only front rooms never receive Main Gate
+    private_only = SolvedLayout(
+        plot_width=feet_to_units(20),
+        plot_length=feet_to_units(20),
+        external_wall_thickness=18,
+        internal_wall_thickness=9,
+        rooms=[
+            SolvedRoom(
+                id="bedroom_1",
+                type=RoomType.BEDROOM,
+                category=RoomCategory.ENCLOSED,
+                label="BED ROOM",
+                x=18,
+                y=18,
+                width=444,
+                length=444,
+            )
+        ],
+    )
+    assert select_main_gate_span_units(private_only, StyleConfig()) is None
+
+
 def test_narrow_staircase_uses_straight_flight():
     narrow_stair = SolvedRoom(
         id="staircase",
@@ -129,7 +188,7 @@ def test_custom_config_wall_and_style_overrides():
     raw["style"]["stair_up_label"] = "GO UP"
     catalog = RoomCatalog(raw)
 
-    spec = build_spec_from_prompt("25x40", "2 bedrooms, kitchen, lobby, toilet, verandah, staircase", catalog=catalog)
+    spec = build_spec_from_prompt("25x40", "2 bedrooms, kitchen, lobby, toilet, porch, stairs", catalog=catalog)
     assert spec.external_wall_thickness == 12
     assert spec.internal_wall_thickness == 6
 

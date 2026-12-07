@@ -945,13 +945,23 @@ class LayoutSolver:
                 lits.append(lit)
             return lits
 
-        front_anchored_types = set(scfg.front_anchored_room_types)
-        # Front-anchored spaces (e.g. entry porches) must stay on front road (or an open exterior side), never sealed inside
-        for req in spec.rooms:
-            if req.type in front_anchored_types:
+        present_types = {r.type for r in spec.rooms}
+        active_front_anchor: RoomType | None = next(
+            (rt for rt in scfg.front_anchored_room_types if rt in present_types),
+            None,
+        )
+        # Highest-priority entry room (porch -> lobby -> living_room) stays on front road, never trapped in rear
+        if active_front_anchor is not None:
+            is_open_front_anchor = active_front_anchor in front_open_types
+            for req in spec.rooms:
+                if req.type != active_front_anchor:
+                    continue
                 rv_p = rvars[req.id]
                 if PlotSide.FRONT in open_set:
-                    model.Add(rv_p.y + rv_p.l >= plot_l - ext_t)
+                    if is_open_front_anchor:
+                        model.Add(rv_p.y + rv_p.l >= plot_l - ext_t)
+                    else:
+                        model.Add(rv_p.y + rv_p.l == plot_l - ext_t)
                 elif open_set:
                     model.AddBoolOr(_open_side_touches(req.id, req.type, "front_anchor_ext"))
 
@@ -1055,13 +1065,19 @@ class LayoutSolver:
         for req in spec.rooms:
             rv = rvars[req.id]
             _, pref_zones = self.rules_engine.effective_zones(req)
+            is_front_anchored = (
+                active_front_anchor is not None
+                and req.type == active_front_anchor
+                and PlotSide.FRONT in open_set
+            )
+            eff_front = is_front_anchored or (ZoneName.FRONT in pref_zones)
             is_central_hub = (
                 (req.type in hub_types or (req.label or "").upper() in primary_labels)
                 and ZoneName.CENTRAL in pref_zones
-                and ZoneName.FRONT not in pref_zones
+                and not eff_front
                 and ZoneName.REAR not in pref_zones
             )
-            if ZoneName.FRONT in pref_zones:
+            if eff_front:
                 objective_terms.append((plot_l - rv.y - rv.l) * weights.zone_anchor_weight)
             elif ZoneName.REAR in pref_zones and ZoneName.CENTRAL not in pref_zones:
                 objective_terms.append(rv.y * weights.zone_anchor_weight)
@@ -1084,11 +1100,11 @@ class LayoutSolver:
                 objective_terms.append(at_l.Not() * flush_w)
                 objective_terms.append(at_r.Not() * flush_w)
 
-                if ZoneName.REAR in pref_zones:
+                if ZoneName.REAR in pref_zones and not is_front_anchored:
                     at_t = model.NewBoolVar(f"fl_t_{req.id}")
                     model.Add(rv.y == ext_t).OnlyEnforceIf(at_t)
                     objective_terms.append(at_t.Not() * flush_w)
-                if ZoneName.FRONT in pref_zones:
+                if eff_front:
                     at_b = model.NewBoolVar(f"fl_b_{req.id}")
                     front_y = plot_l if req.type in front_open_types else (plot_l - ext_t)
                     model.Add(rv.y + rv.l == front_y).OnlyEnforceIf(at_b)
@@ -1251,8 +1267,12 @@ class LayoutSolver:
             if catalog.get(r.type).requires_natural_light or catalog.get(r.type).requires_ventilation
         ]
         has_sky_open = any(catalog.get(r.type).is_open_to_sky for r in spec.rooms)
-        front_anchor_set = set(catalog.solver_config.front_anchored_room_types)
-        front_porches = [r for r in spec.rooms if r.type in front_anchor_set]
+        present_types = {r.type for r in spec.rooms}
+        active_anchor_type = next(
+            (rt for rt in catalog.solver_config.front_anchored_room_types if rt in present_types),
+            None,
+        )
+        front_porches = [r for r in spec.rooms if active_anchor_type is not None and r.type == active_anchor_type]
 
         def _min_edge(req) -> int:
             cfg = catalog.get(req.type)

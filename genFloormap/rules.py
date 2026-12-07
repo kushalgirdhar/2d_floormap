@@ -24,7 +24,6 @@ from models import (
     SolvedLayout,
     SolvedRoom,
     StyleConfig,
-    UIConfig,
     ValidationReport,
     ZoneName,
     ZonesConfig,
@@ -62,7 +61,6 @@ class RoomCatalog:
         self.zones = ZonesConfig(**config_data.get("zones", {}))
         self.solver_config = SolverConfig(**config_data.get("solver", {}))
         self.style = StyleConfig(**config_data.get("style", {}))
-        self.ui = UIConfig(**config_data.get("ui", {}))
 
         # Backwards-compatible convenience attributes backed by self.openings
         self.room_door_width: int = self.openings.room_door_width
@@ -146,17 +144,10 @@ class RoomCatalog:
                 if re.sub(r"[.\s]+", "", rule.alias) == pc:
                     return rule.room_type, rule.label
 
-        for cand in candidates:
-            for rule in self.aliases:
-                if len(rule.alias) <= 3:
-                    if re.search(rf"(?<![a-z0-9]){re.escape(rule.alias)}(?![a-z0-9])", cand):
-                        return rule.room_type, rule.label
-                elif rule.alias in cand:
-                    return rule.room_type, rule.label
-
         raise ValueError(
-            f"Unrecognized room name: {raw_name!r}. Try common names like 'bedroom', 'kitchen', 'drg.room', "
-            "'lobby', 'toilet', 'store', 'pooja', 'ots', 'porch', or 'staircase' (or add an alias in configs/default_rules.json)."
+            f"Unrecognized room name: {raw_name!r}. Allowed room types: "
+            "'bedroom', 'porch', 'kitchen', 'living room', 'dining room', 'store', "
+            "'toilet', 'pooja', 'ots', 'lobby', 'stairs'."
         )
 
     def resolve_default_dataset_path(self, explicit_path: Path | str | None = None) -> Path:
