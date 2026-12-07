@@ -1,0 +1,1304 @@
+"""Topology planning, OR-Tools CP-SAT room solver, and L-shape void shaping."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import networkx as nx
+from ortools.sat.python import cp_model
+from shapely.geometry import box
+from shapely.ops import unary_union
+
+from models import (
+    UNITS_PER_FOOT,
+    WALKABLE_RELATIONSHIPS,
+    PlotSide,
+    PlotSpec,
+    RelationshipRule,
+    RelationshipType,
+    RoomRect,
+    RoomRequirement,
+    RoomType,
+    SolvedLayout,
+    SolvedRoom,
+    StaircaseSpec,
+    ValidationReport,
+    ZoneName,
+    format_dimension_pair,
+    format_imperial,
+    units_to_sqft,
+)
+from rules import ArchitecturalRulesEngine, _shared_wall_span, evaluate_zone_bounds
+
+
+# ==============================================================================
+# TOPOLOGY
+# ==============================================================================
+
+VENTILATION_RELATIONSHIPS = {
+    RelationshipType.WINDOW_CONNECTION,
+    RelationshipType.VENTILATION_CONNECTION,
+}
+
+
+@dataclass
+class TopologyPlan:
+    """Structured output of the NetworkX room-relationship analysis."""
+
+    full_graph: nx.MultiGraph
+    walkable_graph: nx.Graph
+    relationships: list[RelationshipRule]
+    entry_room_ids: list[str]
+    unreachable_room_ids: list[str]
+
+
+class TopologyBuilder:
+    """Builds and validates room connectivity and circulation graphs."""
+
+    def __init__(self, rules_engine: ArchitecturalRulesEngine) -> None:
+        self.rules_engine = rules_engine
+
+    def build(self, spec: PlotSpec) -> tuple[TopologyPlan, ValidationReport]:
+        """Construct relationship graphs and verify physical accessibility."""
+        report = ValidationReport()
+        relationships = self.rules_engine.resolved_relationships(spec)
+
+        full_graph = nx.MultiGraph()
+        walkable_graph = nx.Graph()
+
+        for req in spec.rooms:
+            cfg = self.rules_engine.catalog.get(req.type)
+            full_graph.add_node(req.id, room_type=req.type, category=cfg.category)
+            walkable_graph.add_node(req.id, room_type=req.type, category=cfg.category)
+
+        for rel in relationships:
+            if rel.source not in full_graph or rel.target not in full_graph:
+                report.add_error(
+                    "TOPOLOGY_UNKNOWN_NODE",
+                    f"Connection '{rel.source} → {rel.target}' refers to a room not present in your room list "
+                    "(for example: check spelling like 'bedroom_1').",
+                )
+                continue
+
+            full_graph.add_edge(
+                rel.source,
+                rel.target,
+                relationship=rel.relationship,
+                mandatory=rel.mandatory,
+            )
+            if rel.relationship in WALKABLE_RELATIONSHIPS:
+                walkable_graph.add_edge(
+                    rel.source,
+                    rel.target,
+                    relationship=rel.relationship,
+                    mandatory=rel.mandatory,
+                )
+
+        # Determine primary entrance room from config priority
+        tmpl = self.rules_engine.catalog.relationship_templates
+        entry_priority = list(tmpl.entrance_types) + list(tmpl.reception_types) + list(tmpl.hub_types)
+        entry_ids: list[str] = []
+        for rt in entry_priority:
+            match = next((r.id for r in spec.rooms if r.type == rt), None)
+            if match:
+                entry_ids = [match]
+                break
+        if not entry_ids and spec.rooms:
+            entry_ids = [spec.rooms[0].id]
+
+        # Check physical walkability ONLY over DOOR_CONNECTION / OPEN_ARCH_CONNECTION
+        reachable: set[str] = set()
+        for entry in entry_ids:
+            if entry in walkable_graph:
+                reachable.update(nx.node_connected_component(walkable_graph, entry))
+
+        unreachable: list[str] = []
+        for req in spec.rooms:
+            cfg = self.rules_engine.catalog.get(req.type)
+            if cfg.requires_access and req.id not in reachable:
+                unreachable.append(req.id)
+                report.add_error(
+                    "ROOM_UNREACHABLE",
+                    f"Room '{req.id}' has no door or arch path from the entrance, so you cannot walk into it "
+                    "(for example: add a 'lobby' or 'hall', or connect it via a doorway).",
+                    [req.id],
+                )
+
+        plan = TopologyPlan(
+            full_graph=full_graph,
+            walkable_graph=walkable_graph,
+            relationships=relationships,
+            entry_room_ids=entry_ids,
+            unreachable_room_ids=unreachable,
+        )
+        return plan, report
+
+
+# ==============================================================================
+# VOID SHAPING
+# ==============================================================================
+
+def shape_layout_voids(
+    spec: PlotSpec,
+    layout: SolvedLayout,
+    rules_engine: ArchitecturalRulesEngine,
+) -> SolvedLayout:
+    """Apply sliver flattening and L-shape void absorption cleanly onto `layout`."""
+    scfg = rules_engine.catalog.solver_config
+    if not scfg.enable_void_shaping or not layout.rooms:
+        return layout
+
+    req_by_id = {r.id: r for r in spec.rooms}
+    for room in layout.rooms:
+        if not room.rects:
+            room.rects = [RoomRect(x=room.x, y=room.y, width=room.width, length=room.length)]
+
+    # Pass 1: Flatten narrow slivers (< min_extension_width_units) cleanly
+    _widen_rooms_flat(
+        layout=layout,
+        req_by_id=req_by_id,
+        rules_engine=rules_engine,
+        max_expand_step=max(1, scfg.min_extension_width_units - 1),
+    )
+
+    # Pass 1b: Expand O.T.S. lightwells flat within max_dimension so L-wings don't block daylight
+    _widen_rooms_flat(
+        layout=layout,
+        req_by_id=req_by_id,
+        rules_engine=rules_engine,
+        max_expand_step=None,
+        only_open_to_sky=True,
+    )
+
+    # Pass 2: Absorb usable leftover pockets (>= min_extension_width_units) into L-shape wings
+    _absorb_voids_into_wings(
+        layout=layout,
+        rules_engine=rules_engine,
+    )
+
+    # Pass 3: Rectangular edge mop-up for any remaining unclaimed pockets adjacent to full walls
+    _widen_rooms_flat(
+        layout=layout,
+        req_by_id=req_by_id,
+        rules_engine=rules_engine,
+        max_expand_step=None,
+    )
+
+    return layout
+
+
+def _update_core_rect_and_label(room: SolvedRoom, rect: RoomRect) -> None:
+    """Keep primary core rect and room.x/y/width/length/label synchronized."""
+    old_prefix = room.label.split("\n", 1)[0] if "\n" in room.label else room.label
+    room.x = rect.x
+    room.y = rect.y
+    room.width = rect.width
+    room.length = rect.length
+    if room.rects:
+        room.rects[0] = rect
+    else:
+        room.rects = [rect]
+    room.label = f"{old_prefix}\n{format_dimension_pair(rect.width, rect.length)}"
+
+
+def _can_flex_core(req: RoomRequirement | None) -> bool:
+    """True when solver/post-pass may grow room's core rectangle outward."""
+    if req is None:
+        return False
+    if req.allow_dimension_flex:
+        return True
+    return req.target_width is None and req.target_length is None
+
+
+def _within_room_size_limits(
+    room: SolvedRoom,
+    req: RoomRequirement | None,
+    cand_w: int,
+    cand_l: int,
+    rules_engine: ArchitecturalRulesEngine,
+    allow_trap_relax: bool = False,
+) -> bool:
+    """Verify candidate core rectangle respects catalog max_dimension & aspect bounds."""
+    min_w, min_l, cfg = rules_engine.effective_room_bounds(req) if req else (
+        rules_engine.catalog.get(room.type).minimum_width,
+        rules_engine.catalog.get(room.type).minimum_length,
+        rules_engine.catalog.get(room.type),
+    )
+    scfg = rules_engine.catalog.solver_config
+    if room.type == RoomType.STAIRCASE and (req is None or req.target_width is None):
+        if cand_w > scfg.staircase_max_width or cand_l > scfg.staircase_max_length:
+            return False
+    if not allow_trap_relax:
+        if cfg.max_dimension is not None and (req is None or (req.target_width is None and req.target_length is None)):
+            cap = max(cfg.max_dimension, min_w, min_l)
+            if cand_w > cap or cand_l > cap:
+                return False
+    ar_cap = (
+        scfg.trap_aspect_ratio_max
+        if allow_trap_relax
+        else max(scfg.min_aspect_ratio_floor, cfg.preferred_aspect_ratio_max)
+    )
+    old_ratio = max(room.width / max(1, room.length), room.length / max(1, room.width))
+    new_ratio = max(cand_w / max(1, cand_l), cand_l / max(1, cand_w))
+    if new_ratio > max(ar_cap, old_ratio):
+        return False
+    return True
+
+
+def _violates_same_type_gap(
+    room: SolvedRoom,
+    cand_rect: RoomRect,
+    layout: SolvedLayout,
+    rules_engine: ArchitecturalRulesEngine,
+) -> bool:
+    """Prevent expanding a wet/restricted room closer than min_non_adjacent_gap_units to same type."""
+    scfg = rules_engine.catalog.solver_config
+    non_adj = set(rules_engine.catalog.relationship_templates.non_adjacent_same_types)
+    if room.type not in non_adj:
+        return False
+    min_sep = layout.internal_wall_thickness + scfg.min_non_adjacent_gap_units
+    probe = room.model_copy(
+        update={"x": cand_rect.x, "y": cand_rect.y, "width": cand_rect.width, "length": cand_rect.length, "rects": [cand_rect]}
+    )
+    for other in layout.rooms:
+        if other.id == room.id or other.type != room.type:
+            continue
+        for orc in other.all_rects:
+            if _shared_wall_span(probe, other, layout.internal_wall_thickness) > 0:
+                return True
+            y_ov = min(cand_rect.y2, orc.y2) - max(cand_rect.y, orc.y)
+            x_ov = min(cand_rect.x2, orc.x2) - max(cand_rect.x, orc.x)
+            if y_ov > 0:
+                x_gap = max(orc.x - cand_rect.x2, cand_rect.x - orc.x2)
+                if x_gap < min_sep:
+                    return True
+            if x_ov > 0:
+                y_gap = max(orc.y - cand_rect.y2, cand_rect.y - orc.y2)
+                if y_gap < min_sep:
+                    return True
+    return False
+
+
+def _widen_rooms_flat(
+    layout: SolvedLayout,
+    req_by_id: dict[str, RoomRequirement],
+    rules_engine: ArchitecturalRulesEngine,
+    max_expand_step: int | None,
+    only_open_to_sky: bool = False,
+) -> None:
+    """Expand room core rectangles along clear outer sides to remove flat slivers/gaps."""
+    ext_t = layout.external_wall_thickness
+    int_t = layout.internal_wall_thickness
+    plot_w = layout.plot_width
+    plot_l = layout.plot_length
+    scfg = rules_engine.catalog.solver_config
+    front_open_types = set(scfg.front_open_room_types)
+
+    # Order: hubs & open bays first, then habitable rooms, then secondary & OTS
+    def _priority(room: SolvedRoom) -> tuple[int, int]:
+        if room.type in scfg.shape_flexible_room_types:
+            tier = 0
+        elif room.type in scfg.expandable_room_types:
+            tier = 1
+        elif room.type in scfg.secondary_expandable_room_types:
+            tier = 2
+        else:
+            tier = 3
+        return (tier, -(room.width * room.length))
+
+    rooms_ordered = sorted(layout.rooms, key=_priority)
+
+    max_passes = max(1, scfg.void_shaping_max_passes)
+    changed = True
+    iters = 0
+    while changed and iters < max_passes:
+        changed = False
+        iters += 1
+        for room in rooms_ordered:
+            if only_open_to_sky and not rules_engine.catalog.get(room.type).is_open_to_sky:
+                continue
+            req = req_by_id.get(room.id)
+            if not _can_flex_core(req):
+                continue
+            # Only widen core directly if it still consists of a single core rect
+            if len(room.all_rects) != 1:
+                continue
+
+            all_other_rects = [
+                orc
+                for other in layout.rooms
+                if other.id != room.id
+                for orc in other.all_rects
+            ]
+            max_y_plot = plot_l if (room.type in front_open_types and room.y2 == plot_l) else (plot_l - ext_t)
+
+            # Check each of the 4 directions for maximum obstacle-free flat slide
+            for side in ("right", "left", "bottom", "top"):
+                rc = room.all_rects[0]
+                if side == "right":
+                    limit = plot_w - ext_t
+                    for orc in all_other_rects:
+                        if orc.y < rc.y2 + int_t and orc.y2 > rc.y - int_t and orc.x >= rc.x2:
+                            limit = min(limit, orc.x - int_t)
+                    delta = limit - rc.x2
+                    if delta <= 0:
+                        continue
+                    if max_expand_step is not None and delta > max_expand_step:
+                        continue
+                    cand = RoomRect(x=rc.x, y=rc.y, width=rc.width + delta, length=rc.length)
+                elif side == "left":
+                    limit = ext_t
+                    for orc in all_other_rects:
+                        if orc.y < rc.y2 + int_t and orc.y2 > rc.y - int_t and orc.x2 <= rc.x:
+                            limit = max(limit, orc.x2 + int_t)
+                    delta = rc.x - limit
+                    if delta <= 0:
+                        continue
+                    if max_expand_step is not None and delta > max_expand_step:
+                        continue
+                    cand = RoomRect(x=limit, y=rc.y, width=rc.width + delta, length=rc.length)
+                elif side == "bottom":
+                    limit = max_y_plot
+                    for orc in all_other_rects:
+                        if orc.x < rc.x2 + int_t and orc.x2 > rc.x - int_t and orc.y >= rc.y2:
+                            limit = min(limit, orc.y - int_t)
+                    delta = limit - rc.y2
+                    if delta <= 0:
+                        continue
+                    if max_expand_step is not None and delta > max_expand_step:
+                        continue
+                    cand = RoomRect(x=rc.x, y=rc.y, width=rc.width, length=rc.length + delta)
+                else:  # top
+                    limit = ext_t
+                    for orc in all_other_rects:
+                        if orc.x < rc.x2 + int_t and orc.x2 > rc.x - int_t and orc.y2 <= rc.y:
+                            limit = max(limit, orc.y2 + int_t)
+                    delta = rc.y - limit
+                    if delta <= 0:
+                        continue
+                    if max_expand_step is not None and delta > max_expand_step:
+                        continue
+                    cand = RoomRect(x=rc.x, y=limit, width=rc.width, length=rc.length + delta)
+
+                # For non-sliver Pass 3, do not swallow spaces >= min_ext that border a shape_flexible room
+                if not only_open_to_sky and max_expand_step is None and room.type not in scfg.shape_flexible_room_types and delta >= scfg.min_extension_width_units:
+                    if _void_touches_flexible_room(cand, rc, side, int_t, layout, set(scfg.shape_flexible_room_types)):
+                        continue
+
+                if not _within_room_size_limits(
+                    room,
+                    req,
+                    cand.width,
+                    cand.length,
+                    rules_engine,
+                    allow_trap_relax=(max_expand_step is None and not only_open_to_sky),
+                ):
+                    continue
+                if _violates_same_type_gap(room, cand, layout, rules_engine):
+                    continue
+                _update_core_rect_and_label(room, cand)
+                changed = True
+
+
+def _void_touches_flexible_room(
+    cand: RoomRect,
+    old_rc: RoomRect,
+    side: str,
+    int_t: int,
+    layout: SolvedLayout,
+    flex_types: set[RoomType],
+) -> bool:
+    """True if the newly claimed slab touches an L-shape-eligible room across int_t."""
+    if side == "right":
+        slab = RoomRect(x=old_rc.x2 + int_t, y=old_rc.y, width=max(1, cand.x2 - old_rc.x2 - int_t), length=old_rc.length)
+    elif side == "left":
+        slab = RoomRect(x=cand.x, y=old_rc.y, width=max(1, old_rc.x - cand.x - int_t), length=old_rc.length)
+    elif side == "bottom":
+        slab = RoomRect(x=old_rc.x, y=old_rc.y2 + int_t, width=old_rc.width, length=max(1, cand.y2 - old_rc.y2 - int_t))
+    else:
+        slab = RoomRect(x=old_rc.x, y=cand.y, width=old_rc.width, length=max(1, old_rc.y - cand.y - int_t))
+
+    for other in layout.rooms:
+        if other.type not in flex_types:
+            continue
+        for orc in other.all_rects:
+            x_ov = min(slab.x2, orc.x2) - max(slab.x, orc.x)
+            y_ov = min(slab.y2, orc.y2) - max(slab.y, orc.y)
+            if (orc.x2 + int_t == slab.x or slab.x2 + int_t == orc.x) and y_ov > 0:
+                return True
+            if (orc.y2 + int_t == slab.y or slab.y2 + int_t == orc.y) and x_ov > 0:
+                return True
+    return False
+
+
+def _decompose_polygon_to_rects(poly) -> list[RoomRect]:
+    """Decompose an orthogonal Shapely polygon cleanly into disjoint maximal integer RoomRects."""
+    if poly.is_empty or poly.area < 1.0:
+        return []
+    geoms = list(poly.geoms) if hasattr(poly, "geoms") else [poly]
+    out: list[RoomRect] = []
+    for g in geoms:
+        if g.is_empty or g.area < 1.0:
+            continue
+        xs_set: set[int] = set()
+        ys_set: set[int] = set()
+        for ring in [g.exterior, *g.interiors]:
+            for px, py in ring.coords:
+                xs_set.add(int(round(px)))
+                ys_set.add(int(round(py)))
+        xs = sorted(xs_set)
+        ys = sorted(ys_set)
+        if len(xs) < 2 or len(ys) < 2:
+            continue
+        nx, ny = len(xs) - 1, len(ys) - 1
+        active = [[False] * ny for _ in range(nx)]
+        for i in range(nx):
+            cx = 0.5 * (xs[i] + xs[i + 1])
+            for j in range(ny):
+                cy = 0.5 * (ys[j] + ys[j + 1])
+                if g.contains(box(cx - 0.1, cy - 0.1, cx + 0.1, cy + 0.1)):
+                    active[i][j] = True
+
+        while True:
+            best_area = 0
+            best_box: tuple[int, int, int, int] | None = None
+            for i0 in range(nx):
+                for j0 in range(ny):
+                    if not active[i0][j0]:
+                        continue
+                    max_j = ny
+                    for i1 in range(i0, nx):
+                        if not active[i1][j0]:
+                            break
+                        j1 = j0
+                        while j1 < max_j and active[i1][j1]:
+                            j1 += 1
+                        max_j = min(max_j, j1)
+                        area = (xs[i1 + 1] - xs[i0]) * (ys[max_j] - ys[j0])
+                        if area > best_area:
+                            best_area = area
+                            best_box = (i0, j0, i1 + 1, max_j)
+            if best_box is None:
+                break
+            i0, j0, i1, j1 = best_box
+            for ii in range(i0, i1):
+                for jj in range(j0, j1):
+                    active[ii][jj] = False
+            out.append(
+                RoomRect(
+                    x=xs[i0],
+                    y=ys[j0],
+                    width=xs[i1] - xs[i0],
+                    length=ys[j1] - ys[j0],
+                )
+            )
+    return out
+
+
+def _absorb_voids_into_wings(
+    layout: SolvedLayout,
+    rules_engine: ArchitecturalRulesEngine,
+) -> None:
+    """Attach usable leftover interior pockets (>= min_ext) as L/stepped wings on flexible spaces."""
+    ext_t = layout.external_wall_thickness
+    int_t = layout.internal_wall_thickness
+    plot_w = layout.plot_width
+    plot_l = layout.plot_length
+    scfg = rules_engine.catalog.solver_config
+    flex_types = set(scfg.shape_flexible_room_types)
+    min_ext = scfg.min_extension_width_units
+
+    if not flex_types:
+        return
+
+    interior_poly = box(ext_t, ext_t, plot_w - ext_t, plot_l - ext_t)
+
+    wing_priority_types = set(scfg.wing_host_priority_types)
+    max_passes = max(1, scfg.void_shaping_max_passes)
+    open_arch_neighbors: dict[str, set[str]] = {}
+    for rel in layout.relationships:
+        if rel.relationship.value == "OPEN_ARCH_CONNECTION":
+            open_arch_neighbors.setdefault(rel.source, set()).add(rel.target)
+            open_arch_neighbors.setdefault(rel.target, set()).add(rel.source)
+
+    # Iterate until no more adjacent void blocks can attach to a shape_flexible room
+    for _pass in range(max_passes):
+        padded = [
+            box(rc.x - int_t, rc.y - int_t, rc.x2 + int_t, rc.y2 + int_t)
+            for r in layout.rooms
+            for rc in r.all_rects
+        ]
+        if not padded:
+            break
+        leftover = interior_poly.difference(unary_union(padded))
+        void_rects = [
+            vr
+            for vr in _decompose_polygon_to_rects(leftover)
+            if vr.width >= min_ext and vr.length >= min_ext
+        ]
+        if not void_rects:
+            break
+
+        # Largest usable pockets first
+        void_rects.sort(key=lambda v: -(v.width * v.length))
+        attached_any = False
+
+        for vr in void_rects:
+            best_candidate: tuple[tuple[int, int, int], SolvedRoom, list[RoomRect]] | None = None
+            for room in layout.rooms:
+                if room.type not in flex_types:
+                    continue
+                for hrc in room.all_rects:
+                    new_rects = _try_bridge_rect(
+                        hrc,
+                        vr,
+                        int_t,
+                        min_ext,
+                        layout,
+                        room.id,
+                        open_arch_neighbors.get(room.id, set()),
+                    )
+                    if new_rects is None:
+                        continue
+                    # Score: prefer full-edge flush match, larger bridge span, hub/porch priority
+                    span = max(
+                        min(hrc.y2, vr.y2) - max(hrc.y, vr.y)
+                        if (hrc.x2 + int_t == vr.x or vr.x2 + int_t == hrc.x)
+                        else 0,
+                        min(hrc.x2, vr.x2) - max(hrc.x, vr.x)
+                        if (hrc.y2 + int_t == vr.y or vr.y2 + int_t == hrc.y)
+                        else 0,
+                    )
+                    full_flush = 1 if (span == vr.length or span == vr.width) else 0
+                    hub_pref = 2 if room.type in wing_priority_types else 1
+                    score = (full_flush, hub_pref, span)
+                    if best_candidate is None or score > best_candidate[0]:
+                        best_candidate = (score, room, new_rects)
+
+            if best_candidate is not None:
+                _, host_room, add_rects = best_candidate
+                host_room.rects = [*host_room.all_rects, *add_rects]
+                attached_any = True
+                break
+
+        if not attached_any:
+            break
+
+
+def _try_bridge_rect(
+    host_rc: RoomRect,
+    void_rc: RoomRect,
+    int_t: int,
+    min_ext: int,
+    layout: SolvedLayout,
+    host_id: str,
+    open_arch_ids: set[str] | None = None,
+) -> list[RoomRect] | None:
+    """Return bridge + void RoomRects if host_rc cleanly touches void_rc across int_t."""
+    bridge: RoomRect | None = None
+    if host_rc.x2 + int_t == void_rc.x or void_rc.x2 + int_t == host_rc.x:
+        oy1 = max(host_rc.y, void_rc.y)
+        oy2 = min(host_rc.y2, void_rc.y2)
+        if oy2 - oy1 >= min_ext:
+            bx = host_rc.x2 if host_rc.x2 + int_t == void_rc.x else void_rc.x2
+            bridge = RoomRect(x=bx, y=oy1, width=int_t, length=oy2 - oy1)
+    elif host_rc.y2 + int_t == void_rc.y or void_rc.y2 + int_t == host_rc.y:
+        ox1 = max(host_rc.x, void_rc.x)
+        ox2 = min(host_rc.x2, void_rc.x2)
+        if ox2 - ox1 >= min_ext:
+            by = host_rc.y2 if host_rc.y2 + int_t == void_rc.y else void_rc.y2
+            bridge = RoomRect(x=ox1, y=by, width=ox2 - ox1, length=int_t)
+
+    if bridge is None:
+        return None
+
+    # Verify the bridge strip never invades another room's interior or required internal wall thickness
+    b_box = box(bridge.x, bridge.y, bridge.x2, bridge.y2)
+    open_set = open_arch_ids or set()
+    for other in layout.rooms:
+        if other.id == host_id:
+            continue
+        pad = 0 if other.id in open_set else int_t
+        for orc in other.all_rects:
+            if b_box.overlaps(box(orc.x - pad, orc.y - pad, orc.x2 + pad, orc.y2 + pad)):
+                return None
+
+    return [bridge, void_rc]
+
+
+# ==============================================================================
+# CP-SAT LAYOUT SOLVER
+# ==============================================================================
+
+class SolverError(RuntimeError):
+    """Raised when OR-Tools cannot find a feasible architectural layout."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "SOLVER_INFEASIBLE",
+        suggestions: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.suggestions = suggestions
+
+
+@dataclass
+class _RoomVars:
+    x: cp_model.IntVar
+    y: cp_model.IntVar
+    w: cp_model.IntVar
+    l: cp_model.IntVar
+    rot: cp_model.IntVar | None
+
+
+class LayoutSolver:
+    """Constraint-based 2D residential layout solver using OR-Tools CP-SAT."""
+
+    def __init__(
+        self,
+        rules_engine: ArchitecturalRulesEngine,
+        timeout_seconds: float | None = None,
+    ) -> None:
+        self.rules_engine = rules_engine
+        self.timeout_seconds = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else rules_engine.catalog.solver_config.timeout_seconds
+        )
+
+    def solve(self, spec: PlotSpec, topology: TopologyPlan) -> SolvedLayout:
+        """Solve non-overlapping room coordinates and dimensions in half-inch units."""
+        model = cp_model.CpModel()
+        plot_w = spec.width
+        plot_l = spec.length
+        ext_t = spec.external_wall_thickness
+        int_t = spec.internal_wall_thickness
+
+        catalog = self.rules_engine.catalog
+        scfg = catalog.solver_config
+        weights = scfg.weights
+        front_open_types = set(scfg.front_open_room_types)
+        expandable_types = set(scfg.expandable_room_types)
+        secondary_expandable_types = set(scfg.secondary_expandable_room_types)
+        prop_sizes = scfg.default_proportional_sizes
+        sqft_divisor = UNITS_PER_FOOT * UNITS_PER_FOOT
+
+        rvars: dict[str, _RoomVars] = {}
+        objective_terms: list[cp_model.LinearExpr] = []
+
+        # Proportional auto-target scaling when user omits room dimensions
+        nominal_total_area = sum(
+            (req.target_width * req.target_length)
+            if (req.target_width and req.target_length)
+            else (
+                prop_sizes.get(req.type, (192, 192))[0]
+                * prop_sizes.get(req.type, (192, 192))[1]
+            )
+            for req in spec.rooms
+        )
+        usable_area = max(1, (plot_w - 2 * ext_t) * (plot_l - ext_t) * scfg.usable_area_factor)
+        raw_scale = (usable_area / max(1, nominal_total_area)) ** 0.5
+        area_scale = min(scfg.area_scale_max, max(scfg.area_scale_min, raw_scale))
+
+        # 1. Room decision variables & boundary constraints
+        for req in spec.rooms:
+            min_w, min_l, cfg = self.rules_engine.effective_room_bounds(req)
+            is_front_open = req.type in front_open_types
+            x_min = ext_t
+            x_max = plot_w - ext_t
+            y_min = ext_t
+            y_max = plot_l if is_front_open else (plot_l - ext_t)
+
+            x = model.NewIntVar(x_min, x_max, f"x_{req.id}")
+            y = model.NewIntVar(y_min, y_max, f"y_{req.id}")
+
+            rot_var: cp_model.IntVar | None = None
+            has_fixed_target = (
+                req.target_width is not None
+                and req.target_length is not None
+                and not req.allow_dimension_flex
+            )
+            if has_fixed_target:
+                tw, tl = req.target_width, req.target_length
+                assert tw is not None and tl is not None
+                if tw == tl or not req.allow_rotation:
+                    w = model.NewIntVar(tw, tw, f"w_{req.id}")
+                    l = model.NewIntVar(tl, tl, f"l_{req.id}")
+                else:
+                    rot_var = model.NewBoolVar(f"rot_{req.id}")
+                    w = model.NewIntVar(min(tw, tl), max(tw, tl), f"w_{req.id}")
+                    l = model.NewIntVar(min(tw, tl), max(tw, tl), f"l_{req.id}")
+                    model.Add(w == tw).OnlyEnforceIf(rot_var.Not())
+                    model.Add(l == tl).OnlyEnforceIf(rot_var.Not())
+                    model.Add(w == tl).OnlyEnforceIf(rot_var)
+                    model.Add(l == tw).OnlyEnforceIf(rot_var)
+                    objective_terms.append(rot_var * weights.rotation_penalty)
+            else:
+                low_dim = min(min_w, min_l)
+                max_w_bound = (
+                    min(plot_w - 2 * ext_t, scfg.staircase_max_width)
+                    if req.type == RoomType.STAIRCASE and req.target_width is None
+                    else (plot_w - 2 * ext_t)
+                )
+                max_l_bound = (
+                    min(plot_l - ext_t, scfg.staircase_max_length)
+                    if req.type == RoomType.STAIRCASE and req.target_length is None
+                    else (plot_l - ext_t)
+                )
+                if cfg.max_dimension is not None and req.target_width is None and req.target_length is None:
+                    cap = max(cfg.max_dimension, min_w, min_l)
+                    max_w_bound = min(max_w_bound, cap)
+                    max_l_bound = min(max_l_bound, cap)
+                w = model.NewIntVar(low_dim, max_w_bound, f"w_{req.id}")
+                l = model.NewIntVar(low_dim, max_l_bound, f"l_{req.id}")
+
+                ori = model.NewBoolVar(f"ori_{req.id}")
+                model.Add(w >= min_w).OnlyEnforceIf(ori.Not())
+                model.Add(l >= min_l).OnlyEnforceIf(ori.Not())
+                model.Add(w >= min_l).OnlyEnforceIf(ori)
+                model.Add(l >= min_w).OnlyEnforceIf(ori)
+
+                ar_num = max(2, int(round(cfg.preferred_aspect_ratio_max * 2)))
+                model.Add(2 * w <= ar_num * l)
+                model.Add(2 * l <= ar_num * w)
+
+                if req.target_width is not None or req.target_length is not None:
+                    if req.target_width is not None:
+                        dw = model.NewIntVar(0, plot_w, f"dw_{req.id}")
+                        model.AddAbsEquality(dw, w - req.target_width)
+                        objective_terms.append(dw * weights.flex_target_deviation)
+                    if req.target_length is not None:
+                        dl = model.NewIntVar(0, plot_l, f"dl_{req.id}")
+                        model.AddAbsEquality(dl, l - req.target_length)
+                        objective_terms.append(dl * weights.flex_target_deviation)
+                else:
+                    base_w, base_l = prop_sizes.get(req.type, (min_w, min_l))
+                    snap = max(1, scfg.snap_units)
+                    auto_w = min(max_w_bound, max(min_w, int(round((base_w * area_scale) / snap) * snap)))
+                    auto_l = min(max_l_bound, max(min_l, int(round((base_l * area_scale) / snap) * snap)))
+                    dw = model.NewIntVar(0, plot_w, f"adw_{req.id}")
+                    dl = model.NewIntVar(0, plot_l, f"adl_{req.id}")
+                    model.AddAbsEquality(dw, w - auto_w)
+                    model.AddAbsEquality(dl, l - auto_l)
+                    objective_terms.append(dw * weights.auto_target_deviation)
+                    objective_terms.append(dl * weights.auto_target_deviation)
+                    fill_weight = (
+                        weights.space_fill_reward
+                        if req.type in expandable_types
+                        else (
+                            weights.secondary_space_fill_reward
+                            if req.type in secondary_expandable_types
+                            else (
+                                weights.ots_space_fill_reward
+                                if cfg.is_open_to_sky
+                                else 0
+                            )
+                        )
+                    )
+                    if fill_weight > 0:
+                        area_raw = model.NewIntVar(0, max_w_bound * max_l_bound, f"ar_{req.id}")
+                        max_sqft = (max_w_bound * max_l_bound) // sqft_divisor + 1
+                        sqft_var = model.NewIntVar(0, max_sqft, f"sf_{req.id}")
+                        model.AddMultiplicationEquality(area_raw, [w, l])
+                        model.AddDivisionEquality(sqft_var, area_raw, sqft_divisor)
+                        objective_terms.append(-sqft_var * fill_weight)
+
+            model.Add(x + w <= x_max)
+            model.Add(y + l <= y_max)
+
+            # Zoning constraints from ArchitecturalRulesEngine
+            mandatory_zones, preferred_zones = self.rules_engine.effective_zones(req)
+            for z in mandatory_zones:
+                z_min, z_max = evaluate_zone_bounds(z, plot_l, self.rules_engine.zone_config)
+                model.Add(2 * y + l >= 2 * z_min)
+                model.Add(2 * y + l <= 2 * z_max)
+
+            if preferred_zones:
+                z_bounds = [
+                    evaluate_zone_bounds(z, plot_l, self.rules_engine.zone_config)
+                    for z in preferred_zones
+                ]
+                pref_min = min(b[0] for b in z_bounds)
+                pref_max = max(b[1] for b in z_bounds)
+                in_pref = model.NewBoolVar(f"in_pref_{req.id}")
+                model.Add(2 * y + l >= 2 * pref_min).OnlyEnforceIf(in_pref)
+                model.Add(2 * y + l <= 2 * pref_max).OnlyEnforceIf(in_pref)
+                objective_terms.append(in_pref.Not() * weights.zone_miss_penalty)
+
+            rvars[req.id] = _RoomVars(x=x, y=y, w=w, l=l, rot=rot_var)
+
+        # 2. Pairwise Non-Overlap with exact clear_internal wall-gap accounting
+        open_arch_pairs = {
+            tuple(sorted((r.source, r.target)))
+            for r in topology.relationships
+            if r.relationship == RelationshipType.OPEN_ARCH_CONNECTION
+        }
+        rel_by_pair: dict[tuple[str, str], list[RelationshipRule]] = {}
+        for rel in topology.relationships:
+            rel_by_pair.setdefault(tuple(sorted((rel.source, rel.target))), []).append(rel)
+
+        non_adj_same_types = set(catalog.relationship_templates.non_adjacent_same_types)
+        req_by_id = {r.id: r for r in spec.rooms}
+        room_ids = [r.id for r in spec.rooms]
+        for i in range(len(room_ids)):
+            req_a = spec.rooms[i]
+            for j in range(i + 1, len(room_ids)):
+                req_b = spec.rooms[j]
+                id_a, id_b = room_ids[i], room_ids[j]
+                pair_key = tuple(sorted((id_a, id_b)))
+                gap = 0 if pair_key in open_arch_pairs else int_t
+                a, b = rvars[id_a], rvars[id_b]
+
+                b_left = model.NewBoolVar(f"left_{id_a}_{id_b}")
+                b_right = model.NewBoolVar(f"right_{id_a}_{id_b}")
+                b_above = model.NewBoolVar(f"above_{id_a}_{id_b}")
+                b_below = model.NewBoolVar(f"below_{id_a}_{id_b}")
+
+                model.Add(a.x + a.w + gap <= b.x).OnlyEnforceIf(b_left)
+                model.Add(b.x + b.w + gap <= a.x).OnlyEnforceIf(b_right)
+                model.Add(a.y + a.l + gap <= b.y).OnlyEnforceIf(b_above)
+                model.Add(b.y + b.l + gap <= a.y).OnlyEnforceIf(b_below)
+                model.AddBoolOr([b_left, b_right, b_above, b_below])
+
+                rels = rel_by_pair.get(pair_key, [])
+                if rels:
+                    min_span = max(
+                        (
+                            r.min_opening_width
+                            if r.min_opening_width is not None
+                            else (
+                                catalog.service_door_width
+                                if r.relationship
+                                in {
+                                    RelationshipType.DOOR_CONNECTION,
+                                    RelationshipType.OPEN_ARCH_CONNECTION,
+                                }
+                                else scfg.min_adjacency_overlap_units
+                            )
+                        )
+                        for r in rels
+                    )
+                    any_mandatory = any(r.mandatory for r in rels)
+                    touch_ind = model.NewBoolVar(f"rel_touch_{id_a}_{id_b}")
+                    self._add_touch_disjunction(
+                        model=model,
+                        a=a,
+                        b=b,
+                        prefix=f"rel_{id_a}_{id_b}",
+                        gap=gap,
+                        min_span=min_span,
+                        plot_w=plot_w,
+                        plot_l=plot_l,
+                        indicator=touch_ind,
+                        sep_literals=(b_left, b_right, b_above, b_below),
+                    )
+                    if any_mandatory:
+                        model.Add(touch_ind == 1)
+                    else:
+                        objective_terms.append(touch_ind.Not() * weights.preferred_rel_penalty)
+
+                # Strongly prevent same-type pairs in non_adjacent_same_types from sharing any wall
+                if (
+                    req_a.type == req_b.type
+                    and req_a.type in non_adj_same_types
+                    and weights.same_type_touch_penalty > 0
+                ):
+                    same_touch = model.NewBoolVar(f"same_touch_{id_a}_{id_b}")
+                    self._forbid_shared_wall_unless_indicator(
+                        model=model,
+                        a=a,
+                        b=b,
+                        sep_gap=int_t + scfg.min_non_adjacent_gap_units,
+                        prefix=f"no_seq_{id_a}_{id_b}",
+                        allow_touch_ind=same_touch,
+                    )
+                    objective_terms.append(same_touch * weights.same_type_touch_penalty)
+
+        # 3. Ventilation / Natural Light strictly on open_sides OR O.T.S./open provider
+        open_set = set(spec.open_sides)
+        req_by_id = {r.id: r for r in spec.rooms}
+
+        def _open_side_touches(r_id: str, r_type: RoomType, prefix: str) -> list[cp_model.IntVar]:
+            rv_r = rvars[r_id]
+            lits: list[cp_model.IntVar] = []
+            if PlotSide.LEFT in open_set:
+                lit = model.NewBoolVar(f"{prefix}_l_{r_id}")
+                model.Add(rv_r.x == ext_t).OnlyEnforceIf(lit)
+                lits.append(lit)
+            if PlotSide.RIGHT in open_set:
+                lit = model.NewBoolVar(f"{prefix}_r_{r_id}")
+                model.Add(rv_r.x + rv_r.w == plot_w - ext_t).OnlyEnforceIf(lit)
+                lits.append(lit)
+            if PlotSide.REAR in open_set:
+                lit = model.NewBoolVar(f"{prefix}_t_{r_id}")
+                model.Add(rv_r.y == ext_t).OnlyEnforceIf(lit)
+                lits.append(lit)
+            if PlotSide.FRONT in open_set:
+                lit = model.NewBoolVar(f"{prefix}_b_{r_id}")
+                if r_type in front_open_types:
+                    model.Add(rv_r.y + rv_r.l >= plot_l - ext_t).OnlyEnforceIf(lit)
+                else:
+                    model.Add(rv_r.y + rv_r.l == plot_l - ext_t).OnlyEnforceIf(lit)
+                lits.append(lit)
+            return lits
+
+        front_anchored_types = set(scfg.front_anchored_room_types)
+        # Front-anchored spaces (e.g. entry porches) must stay on front road (or an open exterior side), never sealed inside
+        for req in spec.rooms:
+            if req.type in front_anchored_types:
+                rv_p = rvars[req.id]
+                if PlotSide.FRONT in open_set:
+                    model.Add(rv_p.y + rv_p.l >= plot_l - ext_t)
+                elif open_set:
+                    model.AddBoolOr(_open_side_touches(req.id, req.type, "front_anchor_ext"))
+
+        vent_providers = [
+            r.id for r in spec.rooms if catalog.get(r.type).provides_ventilation
+        ]
+        # Roofed open spaces (porch/verandah/balcony) only ventilate neighbors if open to an open_side
+        vp_open_lits: dict[str, list[cp_model.IntVar]] = {}
+        for vp_id in vent_providers:
+            vp_req = req_by_id[vp_id]
+            if not catalog.get(vp_req.type).is_open_to_sky:
+                vp_open_lits[vp_id] = _open_side_touches(vp_id, vp_req.type, "vp_ext")
+
+        for req in spec.rooms:
+            cfg = catalog.get(req.type)
+            if not (cfg.requires_natural_light or cfg.requires_ventilation):
+                continue
+            rv = rvars[req.id]
+            touch_opts = _open_side_touches(req.id, req.type, "ext")
+
+            for vp_id in vent_providers:
+                if vp_id == req.id:
+                    continue
+                if vp_id in vp_open_lits and not vp_open_lits[vp_id]:
+                    continue
+                vp = rvars[vp_id]
+                vp_touch = model.NewBoolVar(f"vent_{req.id}_{vp_id}")
+                self._add_touch_disjunction(
+                    model=model,
+                    a=rv,
+                    b=vp,
+                    prefix=f"v_{req.id}_{vp_id}",
+                    gap=int_t,
+                    min_span=scfg.min_ventilation_overlap_units,
+                    plot_w=plot_w,
+                    plot_l=plot_l,
+                    indicator=vp_touch,
+                )
+                if vp_id in vp_open_lits:
+                    model.AddBoolOr([vp_touch.Not(), *vp_open_lits[vp_id]])
+                touch_opts.append(vp_touch)
+
+            if catalog.openings.enforce_window_constraints:
+                if not touch_opts:
+                    raise SolverError(
+                        f"Room {req.id!r} requires light/ventilation, but plot has no usable open side or O.T.S."
+                    )
+                model.AddBoolOr(touch_opts)
+            elif touch_opts:
+                vent_ok = model.NewBoolVar(f"vent_ok_{req.id}")
+                model.AddBoolOr(touch_opts).OnlyEnforceIf(vent_ok)
+                objective_terms.append(vent_ok.Not() * weights.ventilation_miss_penalty)
+
+        # 3b. Config-driven shared wall partners (e.g., Toilet must share wall with a Bedroom if possible)
+        if weights.wall_partner_miss_penalty > 0:
+            for child_type, partner_type in catalog.relationship_templates.wall_partner_rules.items():
+                partners = [r for r in spec.rooms if r.type == partner_type]
+                if not partners:
+                    continue
+                for req in spec.rooms:
+                    if req.type != child_type:
+                        continue
+                    has_mandatory_partner = any(
+                        r.mandatory
+                        and (
+                            (r.source == req.id and req_by_id.get(r.target) and req_by_id[r.target].type == partner_type)
+                            or (r.target == req.id and req_by_id.get(r.source) and req_by_id[r.source].type == partner_type)
+                        )
+                        for r in topology.relationships
+                    )
+                    if has_mandatory_partner:
+                        continue
+                    rv = rvars[req.id]
+                    partner_touches: list[cp_model.IntVar] = []
+                    for p in partners:
+                        if p.id == req.id:
+                            continue
+                        pt = model.NewBoolVar(f"wp_{req.id}_{p.id}")
+                        pair_gap = 0 if tuple(sorted((req.id, p.id))) in open_arch_pairs else int_t
+                        self._add_touch_disjunction(
+                            model=model,
+                            a=rv,
+                            b=rvars[p.id],
+                            prefix=f"wp_{req.id}_{p.id}",
+                            gap=pair_gap,
+                            min_span=scfg.min_adjacency_overlap_units,
+                            plot_w=plot_w,
+                            plot_l=plot_l,
+                            indicator=pt,
+                        )
+                        partner_touches.append(pt)
+                    if partner_touches:
+                        any_partner = model.NewBoolVar(f"wp_any_{req.id}")
+                        model.AddBoolOr(partner_touches).OnlyEnforceIf(any_partner)
+                        objective_terms.append(any_partner.Not() * weights.wall_partner_miss_penalty)
+
+        # 4. Zone-aligned anchoring + Center Hub + Flush Rectangular Outer Shell alignment
+        flush_w = weights.flush_edge_reward
+        hub_types = set(catalog.relationship_templates.hub_types)
+        primary_labels = {lbl.upper() for lbl in catalog.relationship_templates.primary_hub_labels}
+        for req in spec.rooms:
+            rv = rvars[req.id]
+            _, pref_zones = self.rules_engine.effective_zones(req)
+            is_central_hub = (
+                (req.type in hub_types or (req.label or "").upper() in primary_labels)
+                and ZoneName.CENTRAL in pref_zones
+                and ZoneName.FRONT not in pref_zones
+                and ZoneName.REAR not in pref_zones
+            )
+            if ZoneName.FRONT in pref_zones:
+                objective_terms.append((plot_l - rv.y - rv.l) * weights.zone_anchor_weight)
+            elif ZoneName.REAR in pref_zones and ZoneName.CENTRAL not in pref_zones:
+                objective_terms.append(rv.y * weights.zone_anchor_weight)
+            else:
+                dist_mid_y = model.NewIntVar(0, plot_l, f"midy_{req.id}")
+                model.AddAbsEquality(dist_mid_y, 2 * rv.y + rv.l - plot_l)
+                w_center = weights.center_hub_weight if is_central_hub else 1
+                objective_terms.append(dist_mid_y * w_center)
+                if is_central_hub and weights.center_hub_weight > 0:
+                    dist_mid_x = model.NewIntVar(0, plot_w, f"midx_{req.id}")
+                    model.AddAbsEquality(dist_mid_x, 2 * rv.x + rv.w - plot_w)
+                    objective_terms.append(dist_mid_x * weights.center_hub_weight)
+
+            # Encourage perimeter rooms (not central hall hubs) to snap flush to plot edges
+            if flush_w > 0 and not is_central_hub:
+                at_l = model.NewBoolVar(f"fl_l_{req.id}")
+                at_r = model.NewBoolVar(f"fl_r_{req.id}")
+                model.Add(rv.x == ext_t).OnlyEnforceIf(at_l)
+                model.Add(rv.x + rv.w == plot_w - ext_t).OnlyEnforceIf(at_r)
+                objective_terms.append(at_l.Not() * flush_w)
+                objective_terms.append(at_r.Not() * flush_w)
+
+                if ZoneName.REAR in pref_zones:
+                    at_t = model.NewBoolVar(f"fl_t_{req.id}")
+                    model.Add(rv.y == ext_t).OnlyEnforceIf(at_t)
+                    objective_terms.append(at_t.Not() * flush_w)
+                if ZoneName.FRONT in pref_zones:
+                    at_b = model.NewBoolVar(f"fl_b_{req.id}")
+                    front_y = plot_l if req.type in front_open_types else (plot_l - ext_t)
+                    model.Add(rv.y + rv.l == front_y).OnlyEnforceIf(at_b)
+                    objective_terms.append(at_b.Not() * flush_w)
+
+        if objective_terms:
+            model.Minimize(sum(objective_terms))
+
+        solver = cp_model.CpSolver()
+        solver.parameters.max_time_in_seconds = self.timeout_seconds
+        solver.parameters.num_search_workers = scfg.num_search_workers
+        solver.parameters.random_seed = scfg.random_seed
+
+        status = solver.Solve(model)
+        if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            raise self._diagnose_infeasibility(spec, solver.StatusName(status))
+
+        solved_rooms: list[SolvedRoom] = []
+        staircases: list[StaircaseSpec] = []
+        tread_units = catalog.style.stair_tread_units
+        for req in spec.rooms:
+            rv = rvars[req.id]
+            rx = int(solver.Value(rv.x))
+            ry = int(solver.Value(rv.y))
+            rw = int(solver.Value(rv.w))
+            rl = int(solver.Value(rv.l))
+            cfg = catalog.get(req.type)
+            label_name = req.label or cfg.label_prefix or req.type.value.upper()
+            full_label = f"{label_name}\n{format_dimension_pair(rw, rl)}"
+            _, pref_zones = self.rules_engine.effective_zones(req)
+            solved_rooms.append(
+                SolvedRoom(
+                    id=req.id,
+                    type=req.type,
+                    category=cfg.category,
+                    label=full_label,
+                    x=rx,
+                    y=ry,
+                    width=rw,
+                    length=rl,
+                    zones=pref_zones,
+                )
+            )
+            if req.type == RoomType.STAIRCASE:
+                staircases.append(StaircaseSpec(room_id=req.id, tread_units=tread_units))
+
+        layout = SolvedLayout(
+            plot_width=plot_w,
+            plot_length=plot_l,
+            external_wall_thickness=ext_t,
+            internal_wall_thickness=int_t,
+            open_sides=list(spec.open_sides),
+            floor=spec.floor,
+            title=spec.title,
+            rooms=solved_rooms,
+            relationships=topology.relationships,
+            staircases=staircases,
+            metadata={"solver_status": solver.StatusName(status)},
+        )
+        return shape_layout_voids(spec, layout, self.rules_engine)
+
+    @staticmethod
+    def _add_touch_disjunction(
+        model: cp_model.CpModel,
+        a: _RoomVars,
+        b: _RoomVars,
+        prefix: str,
+        gap: int,
+        min_span: int,
+        plot_w: int,
+        plot_l: int,
+        indicator: cp_model.IntVar,
+        sep_literals: tuple[cp_model.IntVar, cp_model.IntVar, cp_model.IntVar, cp_model.IntVar] | None = None,
+    ) -> None:
+        tl = model.NewBoolVar(f"{prefix}_tl")
+        tr = model.NewBoolVar(f"{prefix}_tr")
+        ta = model.NewBoolVar(f"{prefix}_ta")
+        tb = model.NewBoolVar(f"{prefix}_tb")
+
+        if sep_literals is not None:
+            b_left, b_right, b_above, b_below = sep_literals
+            model.AddImplication(tl, b_left)
+            model.AddImplication(tr, b_right)
+            model.AddImplication(ta, b_above)
+            model.AddImplication(tb, b_below)
+
+        model.Add(a.x + a.w + gap == b.x).OnlyEnforceIf(tl)
+        model.Add(b.x + b.w + gap == a.x).OnlyEnforceIf(tr)
+        model.Add(a.y + a.l + gap == b.y).OnlyEnforceIf(ta)
+        model.Add(b.y + b.l + gap == a.y).OnlyEnforceIf(tb)
+
+        ov_y = model.NewIntVar(-plot_l, plot_l, f"{prefix}_ovy")
+        model.Add(ov_y <= a.y + a.l - b.y)
+        model.Add(ov_y <= b.y + b.l - a.y)
+        model.Add(ov_y <= a.l)
+        model.Add(ov_y <= b.l)
+        model.Add(ov_y >= min_span).OnlyEnforceIf(tl)
+        model.Add(ov_y >= min_span).OnlyEnforceIf(tr)
+
+        ov_x = model.NewIntVar(-plot_w, plot_w, f"{prefix}_ovx")
+        model.Add(ov_x <= a.x + a.w - b.x)
+        model.Add(ov_x <= b.x + b.w - a.x)
+        model.Add(ov_x <= a.w)
+        model.Add(ov_x <= b.w)
+        model.Add(ov_x >= min_span).OnlyEnforceIf(ta)
+        model.Add(ov_x >= min_span).OnlyEnforceIf(tb)
+
+        model.AddBoolOr([tl, tr, ta, tb]).OnlyEnforceIf(indicator)
+
+    @staticmethod
+    def _forbid_shared_wall_unless_indicator(
+        model: cp_model.CpModel,
+        a: _RoomVars,
+        b: _RoomVars,
+        sep_gap: int,
+        prefix: str,
+        allow_touch_ind: cp_model.IntVar,
+    ) -> None:
+        """Enforce >= sep_gap separation (or disjoint perpendicular spans) unless allow_touch_ind == 1."""
+        no_touch = allow_touch_ind.Not()
+
+        nv1 = model.NewBoolVar(f"{prefix}_nv1")
+        nv2 = model.NewBoolVar(f"{prefix}_nv2")
+        nv3 = model.NewBoolVar(f"{prefix}_nv3")
+        nv4 = model.NewBoolVar(f"{prefix}_nv4")
+        model.Add(a.x + a.w + sep_gap <= b.x).OnlyEnforceIf(nv1)
+        model.Add(b.x + b.w + sep_gap <= a.x).OnlyEnforceIf(nv2)
+        model.Add(a.y + a.l <= b.y).OnlyEnforceIf(nv3)
+        model.Add(b.y + b.l <= a.y).OnlyEnforceIf(nv4)
+        model.AddBoolOr([nv1, nv2, nv3, nv4]).OnlyEnforceIf(no_touch)
+
+        nh1 = model.NewBoolVar(f"{prefix}_nh1")
+        nh2 = model.NewBoolVar(f"{prefix}_nh2")
+        nh3 = model.NewBoolVar(f"{prefix}_nh3")
+        nh4 = model.NewBoolVar(f"{prefix}_nh4")
+        model.Add(a.y + a.l + sep_gap <= b.y).OnlyEnforceIf(nh1)
+        model.Add(b.y + b.l + sep_gap <= a.y).OnlyEnforceIf(nh2)
+        model.Add(a.x + a.w <= b.x).OnlyEnforceIf(nh3)
+        model.Add(b.x + b.w <= a.x).OnlyEnforceIf(nh4)
+        model.AddBoolOr([nh1, nh2, nh3, nh4]).OnlyEnforceIf(no_touch)
+
+    def _diagnose_infeasibility(self, spec: PlotSpec, status_name: str) -> SolverError:
+        """Translate raw CP-SAT failure into an actionable architectural explanation."""
+        catalog = self.rules_engine.catalog
+        ext_t = catalog.external_wall_thickness
+        internal_w = max(0, spec.width - 2 * ext_t)
+        internal_l = max(0, spec.length - 2 * ext_t)
+        open_set = set(spec.open_sides)
+        open_names = ", ".join(s.value for s in spec.open_sides) or "none"
+
+        open_perimeter = (
+            (internal_w if PlotSide.FRONT in open_set else 0)
+            + (internal_w if PlotSide.REAR in open_set else 0)
+            + (internal_l if PlotSide.LEFT in open_set else 0)
+            + (internal_l if PlotSide.RIGHT in open_set else 0)
+        )
+
+        vent_rooms = [
+            r for r in spec.rooms
+            if catalog.get(r.type).requires_natural_light or catalog.get(r.type).requires_ventilation
+        ]
+        has_sky_open = any(catalog.get(r.type).is_open_to_sky for r in spec.rooms)
+        front_anchor_set = set(catalog.solver_config.front_anchored_room_types)
+        front_porches = [r for r in spec.rooms if r.type in front_anchor_set]
+
+        def _min_edge(req) -> int:
+            cfg = catalog.get(req.type)
+            if not req.allow_dimension_flex and req.target_width and req.target_length:
+                return min(req.target_width, req.target_length) if req.allow_rotation else req.target_width
+            return min(cfg.minimum_width, cfg.minimum_length)
+
+        min_frontage = sum(_min_edge(r) for r in vent_rooms) + sum(_min_edge(r) for r in front_porches)
+
+        if catalog.openings.enforce_window_constraints and not has_sky_open and vent_rooms and min_frontage > open_perimeter:
+            names = ", ".join(r.id for r in vent_rooms)
+            return SolverError(
+                f"Cannot give outside windows to all {len(vent_rooms)} spaces ({names}) with only [{open_names}] open and no O.T.S.: "
+                f"they need {format_imperial(min_frontage, compact=True)} of open frontage, but only "
+                f"{format_imperial(open_perimeter, compact=True)} is open (for example: add 'ots' or check Rear/Left/Right).",
+                code="INSUFFICIENT_OPEN_PERIMETER_WITHOUT_OTS",
+                suggestions=("add_ots", "enable_rear"),
+            )
+
+        if catalog.openings.enforce_window_constraints and not has_sky_open and len(open_set) == 1 and len(vent_rooms) >= 3:
+            names = ", ".join(r.id for r in vent_rooms)
+            return SolverError(
+                f"Cannot connect {len(vent_rooms)} daylight rooms ({names}) plus lobby doors along one "
+                f"[{open_names}] wall ({format_imperial(open_perimeter, compact=True)}) without an O.T.S. shaft "
+                "(for example: add 'ots' to your rooms or enable Rear/Left/Right).",
+                code="SINGLE_OPEN_SIDE_VENTILATION_DEADLOCK",
+                suggestions=("add_ots", "enable_rear"),
+            )
+
+        min_area = 0
+        for r in spec.rooms:
+            cfg = catalog.get(r.type)
+            w = r.target_width if (not r.allow_dimension_flex and r.target_width) else cfg.minimum_width
+            l = r.target_length if (not r.allow_dimension_flex and r.target_length) else cfg.minimum_length
+            min_area += w * l
+        plot_area = internal_w * internal_l
+        if min_area > plot_area:
+            return SolverError(
+                f"Rooms need at least {round(units_to_sqft(min_area, 1), 1)} sq.ft, which exceeds the usable "
+                f"{round(units_to_sqft(plot_area, 1), 1)} sq.ft interior (for example: remove one room or increase plot size).",
+                code="PLOT_AREA_EXCEEDED",
+            )
+
+        return SolverError(
+            f"Could not arrange all {len(spec.rooms)} rooms and required doorways inside "
+            f"{format_imperial(spec.width, compact=True)} × {format_imperial(spec.length, compact=True)} without overlap "
+            f"(for example: add a central 'lobby', reduce one room, or increase plot size). (status={status_name})",
+            code="SOLVER_INFEASIBLE",
+        )
