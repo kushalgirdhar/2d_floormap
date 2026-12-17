@@ -18,6 +18,7 @@ from floorplan_gen.schema import (
     PlotSpec,
     RelationshipRule,
     RelationshipType,
+    RoomCategory,
     RoomType,
     SolvedLayout,
     SolvedRoom,
@@ -102,6 +103,49 @@ class LayoutSolver:
         raw_scale = (usable_area / max(1, nominal_total_area)) ** 0.5
         area_scale = min(scfg.area_scale_max, max(scfg.area_scale_min, raw_scale))
 
+        inner_w = max(1, plot_w - 2 * ext_t)
+        inner_l = max(1, plot_l - ext_t)
+        inner_area = inner_w * inner_l
+
+        # Precompute universal dimension & plot-width ratio caps, falling back softly on sparse plots
+        room_caps: dict[str, tuple[int | None, int | None]] = {}
+        total_dim_cap_area = 0
+        total_ratio_cap_area = 0
+        for req in spec.rooms:
+            min_w, min_l, cfg = self.rules_engine.effective_room_bounds(req)
+            if req.target_width is not None and req.target_length is not None and not req.allow_dimension_flex:
+                room_caps[req.id] = (req.target_width, req.target_length)
+                total_dim_cap_area += req.target_width * req.target_length
+                total_ratio_cap_area += req.target_width * req.target_length
+                continue
+            dim_cap = (
+                max(cfg.max_dimension, min_w, min_l)
+                if cfg.max_dimension is not None and req.target_width is None and req.target_length is None
+                else None
+            )
+            ratio_w = (
+                self.rules_engine.effective_width_plot_cap(
+                    cfg, plot_w, ext_t, min_w, min_l, len(spec.rooms)
+                )
+                if req.target_width is None and req.target_length is None
+                else None
+            )
+            room_caps[req.id] = (dim_cap, ratio_w)
+            max_w_dim = min(inner_w, dim_cap) if dim_cap is not None else inner_w
+            max_l_dim = min(inner_l, dim_cap) if dim_cap is not None else inner_l
+            max_w_rat = min(inner_w, ratio_w) if ratio_w is not None else inner_w
+            if req.type == RoomType.STAIRCASE and req.target_width is None:
+                max_w_dim = min(max_w_dim, scfg.staircase_max_width)
+                max_l_dim = min(max_l_dim, scfg.staircase_max_length)
+                max_w_rat = min(max_w_rat, scfg.staircase_max_width)
+            total_dim_cap_area += max_w_dim * max_l_dim
+            total_ratio_cap_area += max_w_rat * inner_l
+
+        hard_dim_cap = total_dim_cap_area >= int(inner_area * 1.15)
+        hard_ratio_cap = total_ratio_cap_area >= int(inner_area * 1.10)
+        sqft_vars: dict[str, cp_model.IntVar] = {}
+        max_plot_sqft = (inner_w * inner_l) // sqft_divisor + 1
+
         # 1. Room decision variables & boundary constraints
         for req in spec.rooms:
             min_w, min_l, cfg = self.rules_engine.effective_room_bounds(req)
@@ -137,6 +181,7 @@ class LayoutSolver:
                     objective_terms.append(rot_var * weights.rotation_penalty)
             else:
                 low_dim = min(min_w, min_l)
+                dim_cap, ratio_w = room_caps[req.id]
                 max_w_bound = (
                     min(plot_w - 2 * ext_t, scfg.staircase_max_width)
                     if req.type == RoomType.STAIRCASE and req.target_width is None
@@ -147,10 +192,12 @@ class LayoutSolver:
                     if req.type == RoomType.STAIRCASE and req.target_length is None
                     else (plot_l - ext_t)
                 )
-                if cfg.max_dimension is not None and req.target_width is None and req.target_length is None:
-                    cap = max(cfg.max_dimension, min_w, min_l)
-                    max_w_bound = min(max_w_bound, cap)
-                    max_l_bound = min(max_l_bound, cap)
+                is_strict_secondary = req.type in secondary_expandable_types or cfg.is_open_to_sky
+                if (hard_dim_cap or is_strict_secondary) and dim_cap is not None:
+                    max_w_bound = min(max_w_bound, dim_cap)
+                    max_l_bound = min(max_l_bound, dim_cap)
+                if hard_ratio_cap and ratio_w is not None:
+                    max_w_bound = min(max_w_bound, ratio_w)
                 w = model.NewIntVar(low_dim, max_w_bound, f"w_{req.id}")
                 l = model.NewIntVar(low_dim, max_l_bound, f"l_{req.id}")
 
@@ -163,6 +210,32 @@ class LayoutSolver:
                 ar_num = max(2, int(round(cfg.preferred_aspect_ratio_max * 2)))
                 model.Add(2 * w <= ar_num * l)
                 model.Add(2 * l <= ar_num * w)
+
+                # Soft guard against cramped utility rooms scaling up comfortably on larger plots
+                if (
+                    req.type in scfg.min_comfort_dimension_room_types
+                    and req.target_width is None
+                    and req.target_length is None
+                    and plot_w >= 480
+                    and weights.comfort_dimension_penalty > 0
+                ):
+                    comfort_u = (
+                        scfg.large_plot_comfort_dimension_units
+                        if (plot_w * plot_l >= scfg.large_plot_comfort_min_area)
+                        else scfg.min_comfort_dimension_units
+                    )
+                    w_comf = model.NewBoolVar(f"cw_{req.id}")
+                    l_comf = model.NewBoolVar(f"cl_{req.id}")
+                    model.Add(w >= comfort_u).OnlyEnforceIf(w_comf)
+                    model.Add(l >= comfort_u).OnlyEnforceIf(l_comf)
+                    objective_terms.append(w_comf.Not() * weights.comfort_dimension_penalty)
+                    objective_terms.append(l_comf.Not() * weights.comfort_dimension_penalty)
+
+                # Soft width-ratio guard when sparse huge-plot prompts relax hard ratio caps
+                if weights.over_cap_penalty > 0 and not hard_ratio_cap and ratio_w is not None and ratio_w < max_w_bound:
+                    ov_w = model.NewIntVar(0, max_w_bound, f"ovw_{req.id}")
+                    model.Add(ov_w >= w - ratio_w)
+                    objective_terms.append(ov_w * weights.over_cap_penalty)
 
                 if req.target_width is not None or req.target_length is not None:
                     if req.target_width is not None:
@@ -197,13 +270,19 @@ class LayoutSolver:
                             )
                         )
                     )
+                    area_raw = model.NewIntVar(0, max_w_bound * max_l_bound, f"ar_{req.id}")
+                    max_sqft = (max_w_bound * max_l_bound) // sqft_divisor + 1
+                    sqft_var = model.NewIntVar(0, max_sqft, f"sf_{req.id}")
+                    model.AddMultiplicationEquality(area_raw, [w, l])
+                    model.AddDivisionEquality(sqft_var, area_raw, sqft_divisor)
+                    sqft_vars[req.id] = sqft_var
                     if fill_weight > 0:
-                        area_raw = model.NewIntVar(0, max_w_bound * max_l_bound, f"ar_{req.id}")
-                        max_sqft = (max_w_bound * max_l_bound) // sqft_divisor + 1
-                        sqft_var = model.NewIntVar(0, max_sqft, f"sf_{req.id}")
-                        model.AddMultiplicationEquality(area_raw, [w, l])
-                        model.AddDivisionEquality(sqft_var, area_raw, sqft_divisor)
-                        objective_terms.append(-sqft_var * fill_weight)
+                        target_sf = max(1, (auto_w * auto_l) // sqft_divisor)
+                        cap_sqft = max(1, min(max_sqft, int(round(target_sf * scfg.fill_reward_target_multiplier))))
+                        capped_sf = model.NewIntVar(0, cap_sqft, f"csf_{req.id}")
+                        model.Add(capped_sf <= sqft_var)
+                        objective_terms.append(-capped_sf * fill_weight)
+                        objective_terms.append(-sqft_var * max(1, fill_weight // 3))
 
             model.Add(x + w <= x_max)
             model.Add(y + l <= y_max)
@@ -229,6 +308,19 @@ class LayoutSolver:
 
             rvars[req.id] = _RoomVars(x=x, y=y, w=w, l=l, rot=rot_var)
 
+        # 1b. Balance sibling auto-sized habitable rooms (e.g. multiple bedrooms)
+        if weights.sibling_area_balance_weight > 0:
+            by_type_ids: dict[RoomType, list[str]] = {}
+            for req in spec.rooms:
+                if req.id in sqft_vars and req.type in {RoomType.BEDROOM, RoomType.LIVING_ROOM, RoomType.DINING_ROOM}:
+                    by_type_ids.setdefault(req.type, []).append(req.id)
+            for ids in by_type_ids.values():
+                for idx in range(len(ids) - 1):
+                    id_a, id_b = ids[idx], ids[idx + 1]
+                    diff_sf = model.NewIntVar(0, max_plot_sqft, f"sib_sf_{id_a}_{id_b}")
+                    model.AddAbsEquality(diff_sf, sqft_vars[id_a] - sqft_vars[id_b])
+                    objective_terms.append(diff_sf * weights.sibling_area_balance_weight)
+
         # 2. Pairwise Non-Overlap with exact clear_internal wall-gap accounting
         open_arch_pairs = {
             tuple(sorted((r.source, r.target)))
@@ -239,7 +331,10 @@ class LayoutSolver:
         for rel in topology.relationships:
             rel_by_pair.setdefault(tuple(sorted((rel.source, rel.target))), []).append(rel)
 
-        non_adj_same_types = set(catalog.relationship_templates.non_adjacent_same_types)
+        tmpl = catalog.relationship_templates
+        spine_types = set(tmpl.entrance_types) | set(tmpl.reception_types) | set(tmpl.hub_types)
+        non_adj_same_types = set(tmpl.non_adjacent_same_types)
+        non_adj_pairs = {(a, b) for a, b in tmpl.non_adjacent_pairs} | {(b, a) for a, b in tmpl.non_adjacent_pairs}
         req_by_id = {r.id: r for r in spec.rooms}
         room_ids = [r.id for r in spec.rooms]
         for i in range(len(room_ids)):
@@ -264,12 +359,28 @@ class LayoutSolver:
 
                 rels = rel_by_pair.get(pair_key, [])
                 if rels:
+                    is_entrance_link = (
+                        plot_w >= 480
+                        and (req_a.type in tmpl.entrance_types or req_b.type in tmpl.entrance_types)
+                        and req_a.type in spine_types
+                        and req_b.type in spine_types
+                    )
+                    is_habitable_door = (
+                        plot_w >= 480
+                        and catalog.get(req_a.type).door_width >= catalog.openings.room_door_width
+                        and catalog.get(req_b.type).door_width >= catalog.openings.room_door_width
+                    )
+                    min_door_span = (
+                        scfg.min_entrance_overlap_units
+                        if is_entrance_link
+                        else (scfg.min_habitable_door_overlap_units if is_habitable_door else 0)
+                    )
                     min_span = max(
                         (
                             r.min_opening_width
                             if r.min_opening_width is not None
                             else (
-                                catalog.service_door_width
+                                max(catalog.service_door_width, min_door_span)
                                 if r.relationship
                                 in {
                                     RelationshipType.DOOR_CONNECTION,
@@ -315,6 +426,17 @@ class LayoutSolver:
                         allow_touch_ind=same_touch,
                     )
                     objective_terms.append(same_touch * weights.same_type_touch_penalty)
+                elif (req_a.type, req_b.type) in non_adj_pairs and weights.non_adjacent_pair_penalty > 0:
+                    pair_touch = model.NewBoolVar(f"pair_touch_{id_a}_{id_b}")
+                    self._forbid_shared_wall_unless_indicator(
+                        model=model,
+                        a=a,
+                        b=b,
+                        sep_gap=int_t + 1,
+                        prefix=f"no_pair_{id_a}_{id_b}",
+                        allow_touch_ind=pair_touch,
+                    )
+                    objective_terms.append(pair_touch * weights.non_adjacent_pair_penalty)
 
         # 3. Ventilation / Natural Light strictly on open_sides OR O.T.S./open provider
         open_set = set(spec.open_sides)
@@ -461,8 +583,24 @@ class LayoutSolver:
         flush_w = weights.flush_edge_reward
         hub_types = set(catalog.relationship_templates.hub_types)
         primary_labels = {lbl.upper() for lbl in catalog.relationship_templates.primary_hub_labels}
+        avoid_front_types = set(scfg.avoid_front_edge_room_types)
+        has_alt_vent_source = (
+            bool(vent_providers and any(catalog.get(r.type).is_open_to_sky for r in spec.rooms))
+            or len(open_set - {PlotSide.FRONT}) > 0
+        )
+        enclosed_front_types = {
+            r.type
+            for r in spec.rooms
+            if ZoneName.FRONT in self.rules_engine.effective_zones(r)[1]
+            and catalog.get(r.type).category == RoomCategory.ENCLOSED
+        }
+        rear_covered_widths: list[cp_model.IntVar] = []
+        front_covered_widths: list[cp_model.IntVar] = []
+        left_covered_lengths: list[cp_model.IntVar] = []
+        right_covered_lengths: list[cp_model.IntVar] = []
         for req in spec.rooms:
             rv = rvars[req.id]
+            cfg = catalog.get(req.type)
             _, pref_zones = self.rules_engine.effective_zones(req)
             is_front_anchored = (
                 active_front_anchor is not None
@@ -490,6 +628,57 @@ class LayoutSolver:
                     model.AddAbsEquality(dist_mid_x, 2 * rv.x + rv.w - plot_w)
                     objective_terms.append(dist_mid_x * weights.center_hub_weight)
 
+            # Softly discourage service rooms (always) or private bedrooms (when public front room exists on deep plots) from FRONT
+            has_other_front_enclosed = any(rt != req.type for rt in enclosed_front_types)
+            should_avoid_front = (
+                req.type in avoid_front_types
+                and not is_front_anchored
+                and PlotSide.FRONT in open_set
+                and weights.avoid_front_edge_penalty > 0
+                and (
+                    (not cfg.requires_natural_light and has_alt_vent_source)
+                    or (
+                        cfg.requires_natural_light
+                        and plot_l >= scfg.bedroom_off_front_min_plot_length
+                        and has_other_front_enclosed
+                    )
+                )
+            )
+            if should_avoid_front:
+                at_front = model.NewBoolVar(f"av_front_{req.id}")
+                model.Add(rv.y + rv.l <= plot_l - ext_t - 1).OnlyEnforceIf(at_front.Not())
+                objective_terms.append(at_front * weights.avoid_front_edge_penalty)
+
+            # Encourage full rear & front width coverage by roofed rooms so outer shell stays rectangular without blank notches
+            if weights.rear_edge_fill_weight > 0 and not cfg.is_open_to_sky:
+                at_rear_edge = model.NewBoolVar(f"rcov_{req.id}")
+                model.Add(rv.y == ext_t).OnlyEnforceIf(at_rear_edge)
+                rc_w = model.NewIntVar(0, inner_w, f"rcw_{req.id}")
+                model.Add(rc_w <= rv.w)
+                model.Add(rc_w == 0).OnlyEnforceIf(at_rear_edge.Not())
+                rear_covered_widths.append(rc_w)
+            if weights.front_edge_fill_weight > 0 and not cfg.is_open_to_sky:
+                at_front_edge = model.NewBoolVar(f"fcov_{req.id}")
+                model.Add(rv.y + rv.l >= plot_l - ext_t).OnlyEnforceIf(at_front_edge)
+                fc_w = model.NewIntVar(0, inner_w, f"fcw_{req.id}")
+                model.Add(fc_w <= rv.w)
+                model.Add(fc_w == 0).OnlyEnforceIf(at_front_edge.Not())
+                front_covered_widths.append(fc_w)
+            if weights.left_edge_fill_weight > 0 and not cfg.is_open_to_sky:
+                at_left_edge = model.NewBoolVar(f"lcov_{req.id}")
+                model.Add(rv.x == ext_t).OnlyEnforceIf(at_left_edge)
+                lc_l = model.NewIntVar(0, inner_l, f"lcl_{req.id}")
+                model.Add(lc_l <= rv.l)
+                model.Add(lc_l == 0).OnlyEnforceIf(at_left_edge.Not())
+                left_covered_lengths.append(lc_l)
+            if weights.right_edge_fill_weight > 0 and not cfg.is_open_to_sky:
+                at_right_edge = model.NewBoolVar(f"rcov_x_{req.id}")
+                model.Add(rv.x + rv.w == plot_w - ext_t).OnlyEnforceIf(at_right_edge)
+                rc_l = model.NewIntVar(0, inner_l, f"rcl_{req.id}")
+                model.Add(rc_l <= rv.l)
+                model.Add(rc_l == 0).OnlyEnforceIf(at_right_edge.Not())
+                right_covered_lengths.append(rc_l)
+
             # Encourage perimeter rooms (not central hall hubs) to snap flush to plot edges
             if flush_w > 0 and not is_central_hub:
                 at_l = model.NewBoolVar(f"fl_l_{req.id}")
@@ -508,6 +697,15 @@ class LayoutSolver:
                     front_y = plot_l if req.type in front_open_types else (plot_l - ext_t)
                     model.Add(rv.y + rv.l == front_y).OnlyEnforceIf(at_b)
                     objective_terms.append(at_b.Not() * flush_w)
+
+        if rear_covered_widths and weights.rear_edge_fill_weight > 0:
+            objective_terms.append(-sum(rear_covered_widths) * weights.rear_edge_fill_weight)
+        if front_covered_widths and weights.front_edge_fill_weight > 0:
+            objective_terms.append(-sum(front_covered_widths) * weights.front_edge_fill_weight)
+        if left_covered_lengths and weights.left_edge_fill_weight > 0:
+            objective_terms.append(-sum(left_covered_lengths) * weights.left_edge_fill_weight)
+        if right_covered_lengths and weights.right_edge_fill_weight > 0:
+            objective_terms.append(-sum(right_covered_lengths) * weights.right_edge_fill_weight)
 
         if objective_terms:
             model.Minimize(sum(objective_terms))
@@ -563,7 +761,7 @@ class LayoutSolver:
             staircases=staircases,
             metadata={"solver_status": solver.StatusName(status)},
         )
-        return shape_layout_voids(spec, layout, self.rules_engine)
+        return shape_layout_voids(spec, layout, self.rules_engine, allow_dim_relax=(not hard_dim_cap))
 
     @staticmethod
     def _add_touch_disjunction(

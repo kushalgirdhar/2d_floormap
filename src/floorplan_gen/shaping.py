@@ -17,7 +17,7 @@ from shapely.geometry import box
 from shapely.ops import unary_union
 
 from floorplan_gen.rules.engine import ArchitecturalRulesEngine, _shared_wall_span
-from floorplan_gen.schema import PlotSpec, RoomRect, RoomRequirement, RoomType, SolvedLayout, SolvedRoom
+from floorplan_gen.schema import PlotSide, PlotSpec, RoomRect, RoomRequirement, RoomType, SolvedLayout, SolvedRoom
 from floorplan_gen.units import format_dimension_pair
 
 
@@ -25,6 +25,7 @@ def shape_layout_voids(
     spec: PlotSpec,
     layout: SolvedLayout,
     rules_engine: ArchitecturalRulesEngine,
+    allow_dim_relax: bool = False,
 ) -> SolvedLayout:
     """Apply sliver flattening and L-shape void absorption cleanly onto `layout`."""
     scfg = rules_engine.catalog.solver_config
@@ -65,6 +66,14 @@ def shape_layout_voids(
         req_by_id=req_by_id,
         rules_engine=rules_engine,
         max_expand_step=None,
+        allow_dim_relax=allow_dim_relax,
+    )
+
+    # Pass 4: Eliminate any trapped interior dead pockets strictly into existing requested rooms
+    _eliminate_interior_holes(
+        layout=layout,
+        req_by_id=req_by_id,
+        rules_engine=rules_engine,
     )
 
     return layout
@@ -100,8 +109,12 @@ def _within_room_size_limits(
     cand_l: int,
     rules_engine: ArchitecturalRulesEngine,
     allow_trap_relax: bool = False,
+    layout: SolvedLayout | None = None,
+    allow_dim_relax: bool = False,
+    outer_sliver_delta: int = 0,
+    hole_cap_slack: int = 0,
 ) -> bool:
-    """Verify candidate core rectangle respects catalog max_dimension & aspect bounds."""
+    """Verify candidate core rectangle respects catalog max_dimension, plot-width ratio, & aspect bounds."""
     min_w, min_l, cfg = rules_engine.effective_room_bounds(req) if req else (
         rules_engine.catalog.get(room.type).minimum_width,
         rules_engine.catalog.get(room.type).minimum_length,
@@ -111,14 +124,36 @@ def _within_room_size_limits(
     if room.type == RoomType.STAIRCASE and (req is None or req.target_width is None):
         if cand_w > scfg.staircase_max_width or cand_l > scfg.staircase_max_length:
             return False
-    if not allow_trap_relax:
-        if cfg.max_dimension is not None and (req is None or (req.target_width is None and req.target_length is None)):
-            cap = max(cfg.max_dimension, min_w, min_l)
+    can_cap = req is None or (req.target_width is None and req.target_length is None)
+    if cfg.max_dimension is not None and can_cap:
+        # Always enforce max_dimension on secondary/utility rooms; relax habitable rooms only on sparse plots
+        strict_secondary = room.type in scfg.secondary_expandable_room_types or cfg.is_open_to_sky
+        if strict_secondary or not (allow_trap_relax and allow_dim_relax):
+            cap = max(cfg.max_dimension, min_w, min_l) + hole_cap_slack
             if cand_w > cap or cand_l > cap:
+                return False
+    if layout is not None and can_cap:
+        ratio_cap = rules_engine.effective_width_plot_cap(
+            cfg,
+            layout.plot_width,
+            layout.external_wall_thickness,
+            min_w,
+            min_l,
+            len(layout.rooms),
+        )
+        if ratio_cap is not None:
+            # Option A: allow <= outer_edge_sliver_relax_units extension to snap flush to outer wall while blocking full-width hogging
+            inner_w = max(1, layout.plot_width - 2 * layout.external_wall_thickness)
+            slack = max(
+                scfg.outer_edge_sliver_relax_units if 0 < outer_sliver_delta <= scfg.outer_edge_sliver_relax_units else 0,
+                hole_cap_slack,
+            )
+            eff_ratio_cap = min(int(inner_w * 0.78), ratio_cap + slack) if slack > 0 else ratio_cap
+            if cand_w > eff_ratio_cap:
                 return False
     ar_cap = (
         scfg.trap_aspect_ratio_max
-        if allow_trap_relax
+        if ((allow_trap_relax and allow_dim_relax) or hole_cap_slack > 0)
         else max(scfg.min_aspect_ratio_floor, cfg.preferred_aspect_ratio_max)
     )
     old_ratio = max(room.width / max(1, room.length), room.length / max(1, room.width))
@@ -133,19 +168,28 @@ def _violates_same_type_gap(
     cand_rect: RoomRect,
     layout: SolvedLayout,
     rules_engine: ArchitecturalRulesEngine,
+    allow_same_type: bool = False,
 ) -> bool:
-    """Prevent expanding a wet/restricted room closer than min_non_adjacent_gap_units to same type."""
+    """Prevent expanding a wet/restricted room adjacent to forbidden same-type or paired rooms."""
     scfg = rules_engine.catalog.solver_config
-    non_adj = set(rules_engine.catalog.relationship_templates.non_adjacent_same_types)
-    if room.type not in non_adj:
-        return False
-    min_sep = layout.internal_wall_thickness + scfg.min_non_adjacent_gap_units
+    tmpl = rules_engine.catalog.relationship_templates
+    non_adj = set(tmpl.non_adjacent_same_types)
+    non_adj_pairs = {
+        (a, b) for a, b in tmpl.non_adjacent_pairs
+    } | {
+        (b, a) for a, b in tmpl.non_adjacent_pairs
+    }
     probe = room.model_copy(
         update={"x": cand_rect.x, "y": cand_rect.y, "width": cand_rect.width, "length": cand_rect.length, "rects": [cand_rect]}
     )
     for other in layout.rooms:
-        if other.id == room.id or other.type != room.type:
+        if other.id == room.id:
             continue
+        is_same = (not allow_same_type) and other.type == room.type and room.type in non_adj
+        is_pair = (room.type, other.type) in non_adj_pairs
+        if not is_same and not is_pair:
+            continue
+        min_sep = layout.internal_wall_thickness + (scfg.min_non_adjacent_gap_units if is_same else 1)
         for orc in other.all_rects:
             if _shared_wall_span(probe, other, layout.internal_wall_thickness) > 0:
                 return True
@@ -168,6 +212,7 @@ def _widen_rooms_flat(
     rules_engine: ArchitecturalRulesEngine,
     max_expand_step: int | None,
     only_open_to_sky: bool = False,
+    allow_dim_relax: bool = False,
 ) -> None:
     """Expand room core rectangles along clear outer sides to remove flat slivers/gaps."""
     ext_t = layout.external_wall_thickness
@@ -268,6 +313,10 @@ def _widen_rooms_flat(
                     if _void_touches_flexible_room(cand, rc, side, int_t, layout, set(scfg.shape_flexible_room_types)):
                         continue
 
+                touches_outer_x = (
+                    (side == "right" and cand.x2 == plot_w - ext_t)
+                    or (side == "left" and cand.x == ext_t)
+                )
                 if not _within_room_size_limits(
                     room,
                     req,
@@ -275,6 +324,9 @@ def _widen_rooms_flat(
                     cand.length,
                     rules_engine,
                     allow_trap_relax=(max_expand_step is None and not only_open_to_sky),
+                    layout=layout,
+                    allow_dim_relax=allow_dim_relax,
+                    outer_sliver_delta=(delta if touches_outer_x else 0),
                 ):
                     continue
                 if _violates_same_type_gap(room, cand, layout, rules_engine):
@@ -414,20 +466,33 @@ def _absorb_voids_into_wings(
         if not padded:
             break
         leftover = interior_poly.difference(unary_union(padded))
+        min_perim = min(min_ext, scfg.min_perimeter_wing_width_units)
+
+        def _is_outer_edge_void(vr: RoomRect) -> bool:
+            return (
+                vr.x <= ext_t + int_t
+                or vr.x2 >= plot_w - ext_t - int_t
+                or vr.y <= ext_t + int_t
+            )
+
         void_rects = [
             vr
             for vr in _decompose_polygon_to_rects(leftover)
-            if vr.width >= min_ext and vr.length >= min_ext
+            if (
+                (vr.width >= min_ext and vr.length >= min_ext)
+                or (_is_outer_edge_void(vr) and vr.width >= min_perim and vr.length >= min_perim)
+            )
         ]
         if not void_rects:
             break
 
-        # Largest usable pockets first
-        void_rects.sort(key=lambda v: -(v.width * v.length))
+        # Prioritize outer-wall pockets and largest pockets first
+        void_rects.sort(key=lambda v: (0 if _is_outer_edge_void(v) else 1, -(v.width * v.length)))
         attached_any = False
 
         for vr in void_rects:
-            best_candidate: tuple[tuple[int, int, int], SolvedRoom, list[RoomRect]] | None = None
+            req_bridge_span = min_perim if _is_outer_edge_void(vr) else min_ext
+            best_candidate: tuple[tuple[int, int, int, int], SolvedRoom, list[RoomRect]] | None = None
             for room in layout.rooms:
                 if room.type not in flex_types:
                     continue
@@ -436,14 +501,14 @@ def _absorb_voids_into_wings(
                         hrc,
                         vr,
                         int_t,
-                        min_ext,
+                        req_bridge_span,
                         layout,
                         room.id,
                         open_arch_neighbors.get(room.id, set()),
                     )
                     if new_rects is None:
                         continue
-                    # Score: prefer full-edge flush match, larger bridge span, hub/porch priority
+                    # Score: outer-edge pocket first, full-edge flush match, hub/porch priority, bridge span
                     span = max(
                         min(hrc.y2, vr.y2) - max(hrc.y, vr.y)
                         if (hrc.x2 + int_t == vr.x or vr.x2 + int_t == hrc.x)
@@ -454,7 +519,7 @@ def _absorb_voids_into_wings(
                     )
                     full_flush = 1 if (span == vr.length or span == vr.width) else 0
                     hub_pref = 2 if room.type in wing_priority_types else 1
-                    score = (full_flush, hub_pref, span)
+                    score = (1 if _is_outer_edge_void(vr) else 0, full_flush, hub_pref, span)
                     if best_candidate is None or score > best_candidate[0]:
                         best_candidate = (score, room, new_rects)
 
@@ -507,3 +572,199 @@ def _try_bridge_rect(
                 return None
 
     return [bridge, void_rc]
+
+
+def _enclosed_hole_rects(layout: SolvedLayout) -> list[RoomRect]:
+    """Return trapped/non-open-air leftover pockets inside the building footprint."""
+    ext_t = layout.external_wall_thickness
+    int_t = layout.internal_wall_thickness
+    plot_w = layout.plot_width
+    plot_l = layout.plot_length
+    interior_poly = box(ext_t, ext_t, plot_w - ext_t, plot_l - ext_t)
+    padded = [
+        box(rc.x - int_t, rc.y - int_t, rc.x2 + int_t, rc.y2 + int_t)
+        for r in layout.rooms
+        for rc in r.all_rects
+    ]
+    if not padded:
+        return []
+    leftover = interior_poly.difference(unary_union(padded))
+    if leftover.is_empty or leftover.area < 1.0:
+        return []
+
+    open_set = set(layout.open_sides)
+    comps = list(leftover.geoms) if hasattr(leftover, "geoms") else [leftover]
+    trapped = []
+    for g in comps:
+        if g.is_empty or g.area < 1.0:
+            continue
+        gx1, gy1, gx2, gy2 = g.bounds
+        touches_open = (
+            (PlotSide.FRONT in open_set and gy2 >= plot_l - ext_t - 1e-6)
+            or (PlotSide.REAR in open_set and gy1 <= ext_t + 1e-6)
+            or (PlotSide.LEFT in open_set and gx1 <= ext_t + 1e-6)
+            or (PlotSide.RIGHT in open_set and gx2 >= plot_w - ext_t - 1e-6)
+        )
+        if not touches_open:
+            trapped.append(g)
+    if not trapped:
+        return []
+    return _decompose_polygon_to_rects(unary_union(trapped))
+
+
+def _flat_merge_candidate(
+    rc: RoomRect,
+    vr: RoomRect,
+    int_t: int,
+    layout: SolvedLayout,
+    room_id: str,
+    open_arch_ids: set[str],
+) -> RoomRect | None:
+    """Return expanded single rectangle when `rc` aligns full-edge with `vr` across `int_t`."""
+    cand: RoomRect | None = None
+    if rc.x2 + int_t == vr.x and rc.y == vr.y and rc.y2 == vr.y2:
+        cand = RoomRect(x=rc.x, y=rc.y, width=vr.x2 - rc.x, length=rc.length)
+    elif vr.x2 + int_t == rc.x and rc.y == vr.y and rc.y2 == vr.y2:
+        cand = RoomRect(x=vr.x, y=rc.y, width=rc.x2 - vr.x, length=rc.length)
+    elif rc.y2 + int_t == vr.y and rc.x == vr.x and rc.x2 == vr.x2:
+        cand = RoomRect(x=rc.x, y=rc.y, width=rc.width, length=vr.y2 - rc.y)
+    elif vr.y2 + int_t == rc.y and rc.x == vr.x and rc.x2 == vr.x2:
+        cand = RoomRect(x=rc.x, y=vr.y, width=rc.width, length=rc.y2 - vr.y)
+    if cand is None:
+        return None
+
+    c_box = box(cand.x, cand.y, cand.x2, cand.y2)
+    for other in layout.rooms:
+        if other.id == room_id:
+            continue
+        pad = 0 if other.id in open_arch_ids else int_t
+        for orc in other.all_rects:
+            if c_box.overlaps(box(orc.x - pad, orc.y - pad, orc.x2 + pad, orc.y2 + pad)):
+                return None
+    return cand
+
+
+def _eliminate_interior_holes(
+    layout: SolvedLayout,
+    req_by_id: dict[str, RoomRequirement],
+    rules_engine: ArchitecturalRulesEngine,
+) -> None:
+    """Absorb trapped dead holes strictly into adjacent requested rooms (zero invented rooms)."""
+    int_t = layout.internal_wall_thickness
+    scfg = rules_engine.catalog.solver_config
+    flex_types = set(scfg.shape_flexible_room_types)
+    open_arch_neighbors: dict[str, set[str]] = {}
+    for rel in layout.relationships:
+        if rel.relationship.value == "OPEN_ARCH_CONNECTION":
+            open_arch_neighbors.setdefault(rel.source, set()).add(rel.target)
+            open_arch_neighbors.setdefault(rel.target, set()).add(rel.source)
+
+    max_iters = max(6, len(layout.rooms) * 2)
+    for _ in range(max_iters):
+        void_rects = _enclosed_hole_rects(layout)
+        if not void_rects:
+            break
+        # Handle smallest/corner notches and pockets cleanly first
+        void_rects.sort(key=lambda v: (v.width * v.length))
+        absorbed = False
+
+        for vr in void_rects:
+            # Tier 1: Seamless wing absorption into Lobby / Living / Porch with no min_extension cutoff
+            for room in layout.rooms:
+                if room.type not in flex_types:
+                    continue
+                for hrc in room.all_rects:
+                    span_min = max(int_t, min(vr.width, vr.length))
+                    new_rects = _try_bridge_rect(
+                        hrc, vr, int_t, span_min, layout, room.id, open_arch_neighbors.get(room.id, set())
+                    )
+                    if new_rects is None:
+                        continue
+                    probe = room.model_copy(update={"rects": [*room.all_rects, *new_rects]})
+                    if not _violates_same_type_gap(probe, vr, layout, rules_engine):
+                        room.rects = [*room.all_rects, *new_rects]
+                        absorbed = True
+                        break
+                if absorbed:
+                    break
+            if absorbed:
+                break
+
+            # Tier 2: Full-edge flat merge into adjacent room (allowing bounded hole-absorb cap slack)
+            for relax_same_gap in (False, True):
+                candidate_passes = (False, True) if not relax_same_gap else (False,)
+                for allow_open in candidate_passes:
+                    for room in layout.rooms:
+                        cfg = rules_engine.catalog.get(room.type)
+                        if cfg.is_open_to_sky != allow_open or room.type == RoomType.STAIRCASE or len(room.all_rects) != 1:
+                            continue
+                        req = req_by_id.get(room.id)
+                        if not _can_flex_core(req):
+                            continue
+                        cand = _flat_merge_candidate(
+                            room.all_rects[0], vr, int_t, layout, room.id, open_arch_neighbors.get(room.id, set())
+                        )
+                        if cand is None:
+                            continue
+                        if not _within_room_size_limits(
+                            room, req, cand.width, cand.length, rules_engine,
+                            allow_trap_relax=True, layout=layout, allow_dim_relax=True, hole_cap_slack=96,
+                        ):
+                            continue
+                        if _violates_same_type_gap(room, cand, layout, rules_engine, allow_same_type=relax_same_gap):
+                            continue
+                        _update_core_rect_and_label(room, cand)
+                        absorbed = True
+                        break
+                    if absorbed:
+                        break
+                if absorbed:
+                    break
+                # Tier 3 (before relaxing same-type toilet gap): flush rectangular bay on non-wet enclosed room
+                if not relax_same_gap:
+                    for room in layout.rooms:
+                        cfg = rules_engine.catalog.get(room.type)
+                        if cfg.is_open_to_sky or room.type == RoomType.STAIRCASE:
+                            continue
+                        for hrc in room.all_rects:
+                            req_span = max(vr.width, vr.length)
+                            # Try full-edge bridge on shorter side too if clean rectangle bay
+                            for candidate_span in (req_span, min(vr.width, vr.length)):
+                                new_rects = _try_bridge_rect(
+                                    hrc, vr, int_t, candidate_span, layout, room.id, open_arch_neighbors.get(room.id, set())
+                                )
+                                if new_rects is None:
+                                    continue
+                                if not _violates_same_type_gap(room, vr, layout, rules_engine):
+                                    room.rects = [*room.all_rects, *new_rects]
+                                    absorbed = True
+                                    break
+                            if absorbed:
+                                break
+                        if absorbed:
+                            break
+                if absorbed:
+                    break
+            if absorbed:
+                break
+
+            # Tier 4: Last resort — flush rectangular bridge even if flanked by same-type rooms (still respect non_adjacent_pairs)
+            for room in layout.rooms:
+                cfg = rules_engine.catalog.get(room.type)
+                if cfg.is_open_to_sky or room.type in (RoomType.STAIRCASE, RoomType.PUJA):
+                    continue
+                for hrc in room.all_rects:
+                    new_rects = _try_bridge_rect(
+                        hrc, vr, int_t, min(vr.width, vr.length), layout, room.id, open_arch_neighbors.get(room.id, set())
+                    )
+                    if new_rects is not None and not _violates_same_type_gap(room, vr, layout, rules_engine, allow_same_type=True):
+                        room.rects = [*room.all_rects, *new_rects]
+                        absorbed = True
+                        break
+                if absorbed:
+                    break
+            if absorbed:
+                break
+
+        if not absorbed:
+            break

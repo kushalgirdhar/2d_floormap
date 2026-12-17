@@ -303,6 +303,19 @@ class GeometryBuilder:
         threshold_half = threshold_t // 2
         front_open_types = set(scfg.front_open_room_types)
         open_stair_types = set(scfg.open_stair_threshold_types)
+        room_map = {r.id: r for r in layout.rooms}
+        stair_arch_pairs = {
+            tuple(sorted((r.source, r.target)))
+            for r in layout.relationships
+            if r.relationship == RelationshipType.OPEN_ARCH_CONNECTION
+        }
+        stairs_with_arch = {
+            rid
+            for r in layout.relationships
+            if r.relationship == RelationshipType.OPEN_ARCH_CONNECTION
+            for rid in (r.source, r.target)
+            if room_map.get(rid) and room_map[rid].type == RoomType.STAIRCASE
+        }
 
         walls: list[WallSegment] = []
         seen_keys: set[tuple[str, int, int, int, int]] = set()
@@ -361,10 +374,15 @@ class GeometryBuilder:
             )
 
         def _is_open_stair_pair(a: SolvedRoom, b: SolvedRoom) -> bool:
-            return (
-                (a.type in open_stair_types and b.type == RoomType.STAIRCASE)
-                or (b.type in open_stair_types and a.type == RoomType.STAIRCASE)
-            )
+            if a.type == RoomType.STAIRCASE:
+                stair_r, other_r = a, b
+            elif b.type == RoomType.STAIRCASE:
+                stair_r, other_r = b, a
+            else:
+                return False
+            if stair_r.id in stairs_with_arch:
+                return tuple(sorted((a.id, b.id))) in stair_arch_pairs
+            return other_r.type in open_stair_types
 
         def _add_shared_edges(a: SolvedRoom, b: SolvedRoom) -> None:
             segs_a = room_segs[a.id]
@@ -454,6 +472,43 @@ class GeometryBuilder:
                                 )
 
         rooms = layout.rooms
+        open_set = set(layout.open_sides)
+        padded_interior = unary_union(
+            [
+                box(rc.x - int_t, rc.y - int_t, rc.x2 + int_t, rc.y2 + int_t)
+                for rm in rooms
+                for rc in rm.all_rects
+            ]
+        ) if rooms else box(0, 0, 0, 0)
+        interior_free = box(ext_t, ext_t, plot_w - ext_t, plot_l - ext_t).difference(padded_interior)
+        free_comps = list(interior_free.geoms) if hasattr(interior_free, "geoms") else [interior_free]
+        outdoor_geoms = [
+            fg
+            for fg in free_comps
+            if not fg.is_empty
+            and fg.area > 1.0
+            and (
+                (PlotSide.FRONT in open_set and fg.bounds[3] >= plot_l - ext_t - 1e-6)
+                or (PlotSide.REAR in open_set and fg.bounds[1] <= ext_t + 1e-6)
+                or (PlotSide.LEFT in open_set and fg.bounds[0] <= ext_t + 1e-6)
+                or (PlotSide.RIGHT in open_set and fg.bounds[2] >= plot_w - ext_t - 1e-6)
+            )
+        ]
+
+        def _is_outdoor_pocket(seg: _BoundarySeg) -> bool:
+            if not outdoor_geoms:
+                return False
+            probe = ext_t + int_t
+            if seg.side == "left":
+                pbox = box(max(ext_t, seg.fixed - probe), seg.start, seg.fixed, seg.end)
+            elif seg.side == "right":
+                pbox = box(seg.fixed, seg.start, min(plot_w - ext_t, seg.fixed + probe), seg.end)
+            elif seg.side == "top":
+                pbox = box(seg.start, max(ext_t, seg.fixed - probe), seg.end, seg.fixed)
+            else:
+                pbox = box(seg.start, seg.fixed, seg.end, min(plot_l - ext_t, seg.fixed + probe))
+            return any(og.intersects(pbox) and og.intersection(pbox).area > 1e-6 for og in outdoor_geoms)
+
         # 1. Shared edges across all room pairs
         for i in range(len(rooms)):
             for j in range(i + 1, len(rooms)):
@@ -481,7 +536,7 @@ class GeometryBuilder:
                         if not uncovered:
                             continue
                         has_neighbor = _poly_on_other_side(room_polys_units, r.id, seg, ext_t)
-                        inset_t = ext_t if (seg.fixed >= ext_t and not has_neighbor) else int_t
+                        inset_t = ext_t if (seg.fixed >= ext_t and not has_neighbor and _is_outdoor_pocket(seg)) else int_t
                         for us, ue in uncovered:
                             _add_wall(
                                 WallKind.EXTERNAL if inset_t == ext_t else WallKind.INTERNAL,
@@ -513,7 +568,7 @@ class GeometryBuilder:
                         if not uncovered:
                             continue
                         has_neighbor = _poly_on_other_side(room_polys_units, r.id, seg, ext_t)
-                        inset_t = ext_t if (plot_w - seg.fixed >= ext_t and not has_neighbor) else int_t
+                        inset_t = ext_t if (plot_w - seg.fixed >= ext_t and not has_neighbor and _is_outdoor_pocket(seg)) else int_t
                         for us, ue in uncovered:
                             _add_wall(
                                 WallKind.EXTERNAL if inset_t == ext_t else WallKind.INTERNAL,
@@ -545,7 +600,7 @@ class GeometryBuilder:
                         if not uncovered:
                             continue
                         has_neighbor = _poly_on_other_side(room_polys_units, r.id, seg, ext_t)
-                        inset_t = ext_t if (seg.fixed >= ext_t and not has_neighbor) else int_t
+                        inset_t = ext_t if (seg.fixed >= ext_t and not has_neighbor and _is_outdoor_pocket(seg)) else int_t
                         for us, ue in uncovered:
                             _add_wall(
                                 WallKind.EXTERNAL if inset_t == ext_t else WallKind.INTERNAL,
@@ -591,7 +646,7 @@ class GeometryBuilder:
                         if not uncovered:
                             continue
                         has_neighbor = _poly_on_other_side(room_polys_units, r.id, seg, ext_t)
-                        inset_t = ext_t if (plot_l - seg.fixed >= ext_t and not has_neighbor) else int_t
+                        inset_t = ext_t if (plot_l - seg.fixed >= ext_t and not has_neighbor and _is_outdoor_pocket(seg)) else int_t
                         for us, ue in uncovered:
                             _add_wall(
                                 WallKind.EXTERNAL if inset_t == ext_t else WallKind.INTERNAL,
@@ -605,6 +660,41 @@ class GeometryBuilder:
                                 exterior_side=PlotSide.FRONT if inset_t == ext_t else None,
                                 is_dashed=is_open_front,
                             )
+
+        # Close interior gaps along non-open neighbor outer perimeter walls between true boundary segments
+        open_set = set(layout.open_sides)
+        for side, orient, fixed_lo, fixed_hi in (
+            (PlotSide.LEFT, "vertical", 0, ext_t),
+            (PlotSide.RIGHT, "vertical", plot_w - ext_t, plot_w),
+            (PlotSide.REAR, "horizontal", 0, ext_t),
+        ):
+            if side in open_set:
+                continue
+            ext_side_walls = [
+                w
+                for w in walls
+                if w.kind == WallKind.EXTERNAL
+                and w.exterior_side == side
+                and not w.is_dashed
+                and (
+                    (orient == "vertical" and w.x1 == fixed_lo and w.x2 == fixed_hi)
+                    or (orient == "horizontal" and w.y1 == fixed_lo and w.y2 == fixed_hi)
+                )
+            ]
+            if len(ext_side_walls) < 2:
+                continue
+            if orient == "vertical":
+                span_lo = min(w.y1 for w in ext_side_walls)
+                span_hi = max(w.y2 for w in ext_side_walls)
+                gaps = _uncovered_spans(walls, "vertical", fixed_lo, fixed_hi, span_lo, span_hi)
+                for gs, ge in gaps:
+                    _add_wall(WallKind.EXTERNAL, "vertical", fixed_lo, gs, fixed_hi, ge, ext_t, [], exterior_side=side)
+            else:
+                span_lo = min(w.x1 for w in ext_side_walls)
+                span_hi = max(w.x2 for w in ext_side_walls)
+                gaps = _uncovered_spans(walls, "horizontal", fixed_lo, fixed_hi, span_lo, span_hi)
+                for gs, ge in gaps:
+                    _add_wall(WallKind.EXTERNAL, "horizontal", gs, fixed_lo, ge, fixed_hi, ext_t, [], exterior_side=side)
 
         return walls
 
@@ -680,7 +770,11 @@ class GeometryBuilder:
                     catalog.get(ra.type).door_width or ocfg.room_door_width,
                     catalog.get(rb.type).door_width or ocfg.room_door_width,
                 )
-            min_door = min(desired_w, ocfg.service_door_width)
+            min_door = (
+                min(desired_w, ocfg.room_door_width)
+                if (desired_w >= ocfg.room_door_width and avail >= ocfg.room_door_width)
+                else min(desired_w, ocfg.service_door_width)
+            )
             if avail < min_door:
                 if rel.mandatory:
                     unplaced.append((ra.id, rb.id))
