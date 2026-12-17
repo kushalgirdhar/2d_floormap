@@ -44,6 +44,27 @@ class ArchitecturalRulesEngine:
         min_l = req.min_length if req.min_length is not None else cfg.minimum_length
         return min_w, min_l, cfg
 
+    def effective_width_plot_cap(
+        self,
+        cfg: RoomRuleConfig,
+        plot_width: int,
+        ext_t: int,
+        min_w: int,
+        min_l: int,
+        room_count: int,
+    ) -> int | None:
+        """Return snapped max horizontal width for `cfg` on wide plots, or None."""
+        scfg = self.catalog.solver_config
+        if cfg.max_width_plot_ratio is None or room_count < 4:
+            return None
+        if plot_width < scfg.full_width_split_min_plot_width:
+            return None
+        inner_w = max(1, plot_width - 2 * ext_t)
+        snap = max(1, scfg.snap_units)
+        raw = int((inner_w * cfg.max_width_plot_ratio) // snap) * snap
+        cap = max(min_w, min_l, raw)
+        return cap if cap < inner_w else None
+
     def resolved_relationships(self, spec: PlotSpec) -> list[RelationshipRule]:
         """Return explicit + inferred architectural relationship rules."""
         return infer_default_relationships(spec, catalog=self.catalog)

@@ -119,10 +119,17 @@ def infer_default_relationships(
             _add(anchor.id, extra_rec.id, RelationshipType.OPEN_ARCH_CONNECTION, mandatory=True)
             connected_spine.add(extra_rec.id)
 
+    has_lobby_hub = primary_hub is not None and primary_hub.type == RoomType.LOBBY
     if primary_hub:
+        lobby_door_types = set(tmpl.lobby_door_hub_types)
         for extra_hub in hubs:
             if extra_hub.id != primary_hub.id:
-                _add(primary_hub.id, extra_hub.id, RelationshipType.OPEN_ARCH_CONNECTION, mandatory=True)
+                rel_t = (
+                    RelationshipType.DOOR_CONNECTION
+                    if (has_lobby_hub and extra_hub.type in lobby_door_types)
+                    else RelationshipType.OPEN_ARCH_CONNECTION
+                )
+                _add(primary_hub.id, extra_hub.id, rel_t, mandatory=True)
                 connected_spine.add(extra_hub.id)
 
     # Prefer primary_hub (e.g. Hall) ahead of secondary hubs when resolving parent_priority
@@ -186,7 +193,9 @@ def infer_default_relationships(
             used_parents_by_child_type.setdefault(req.type, []).append(parent.id)
             rel_type = att_rule.relationship if att_rule else RelationshipType.DOOR_CONNECTION
             is_mand = att_rule.mandatory if att_rule else True
-            if (req.type, parent.type) in open_arch_child_parent_pairs:
+            if parent.type == RoomType.LOBBY and req.type in set(tmpl.lobby_door_hub_types):
+                rel_type = RelationshipType.DOOR_CONNECTION
+            elif (req.type, parent.type) in open_arch_child_parent_pairs and not has_lobby_hub:
                 rel_type = RelationshipType.OPEN_ARCH_CONNECTION
             _add(parent.id, req.id, rel_type, mandatory=is_mand)
 
