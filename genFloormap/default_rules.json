@@ -154,6 +154,7 @@
     "dim_offset_min": 18.0,
     "dim_offset_max": 40.0,
     "dim_tick_inches": 4.0,
+    "show_outer_dimensions": false,
     "stair_tread_units": 20,
     "narrow_stair_threshold_inches": 66.0,
     "stair_up_label": "UP",
@@ -379,7 +380,8 @@
     "primary_hub_labels": ["LOBBY", "LIVING ROOM"],
     "non_adjacent_same_types": ["toilet", "puja", "kitchen", "store"],
     "non_adjacent_pairs": [
-      ["puja", "toilet"]
+      ["puja", "toilet"],
+      ["ots", "porch"]
     ],
     "wall_partner_rules": {
       "toilet": "bedroom"

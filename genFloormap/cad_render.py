@@ -1479,16 +1479,17 @@ def build_dimension_lines(
     out.append(LinePrimitive(0.0, dy, pw, dy, stroke=st.dim_color, stroke_width=0.8, layer="DIMENSIONS"))
     out.append(LinePrimitive(-tick, dy + tick, tick, dy - tick, stroke=st.dim_color, stroke_width=0.9, layer="DIMENSIONS"))
     out.append(LinePrimitive(pw - tick, dy + tick, pw + tick, dy - tick, stroke=st.dim_color, stroke_width=0.9, layer="DIMENSIONS"))
-    out.append(
-        TextPrimitive(
-            pw / 2.0,
-            dy - 5.0,
-            format_imperial(geom.layout.plot_width, compact=True),
-            font_size=dim_font,
-            fill=st.dim_text_color,
-            layer="DIMENSIONS",
+    if st.show_outer_dimensions:
+        out.append(
+            TextPrimitive(
+                pw / 2.0,
+                dy - 5.0,
+                format_imperial(geom.layout.plot_width, compact=True),
+                font_size=dim_font,
+                fill=st.dim_text_color,
+                layer="DIMENSIONS",
+            )
         )
-    )
 
     dx = pw + offset
     out.append(LinePrimitive(pw, 0.0, dx + 6.0, 0.0, stroke=st.dim_color, stroke_width=0.6, layer="DIMENSIONS"))
@@ -1496,17 +1497,18 @@ def build_dimension_lines(
     out.append(LinePrimitive(dx, 0.0, dx, pl, stroke=st.dim_color, stroke_width=0.8, layer="DIMENSIONS"))
     out.append(LinePrimitive(dx - tick, tick, dx + tick, -tick, stroke=st.dim_color, stroke_width=0.9, layer="DIMENSIONS"))
     out.append(LinePrimitive(dx - tick, pl + tick, dx + tick, pl - tick, stroke=st.dim_color, stroke_width=0.9, layer="DIMENSIONS"))
-    out.append(
-        TextPrimitive(
-            dx + dim_font * 1.1,
-            pl / 2.0,
-            format_imperial(geom.layout.plot_length, compact=True),
-            font_size=dim_font,
-            fill=st.dim_text_color,
-            rotate_deg=-90.0,
-            layer="DIMENSIONS",
+    if st.show_outer_dimensions:
+        out.append(
+            TextPrimitive(
+                dx + dim_font * 1.1,
+                pl / 2.0,
+                format_imperial(geom.layout.plot_length, compact=True),
+                font_size=dim_font,
+                fill=st.dim_text_color,
+                rotate_deg=-90.0,
+                layer="DIMENSIONS",
+            )
         )
-    )
 
     return out
 

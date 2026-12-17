@@ -254,7 +254,7 @@ class RelationshipTemplatesConfig(BaseModel):
         ]
     )
     non_adjacent_pairs: list[tuple[RoomType, RoomType]] = Field(
-        default_factory=lambda: [(RoomType.PUJA, RoomType.TOILET)]
+        default_factory=lambda: [(RoomType.PUJA, RoomType.TOILET), (RoomType.OTS, RoomType.PORCH)]
     )
     wall_partner_rules: dict[RoomType, RoomType] = Field(
         default_factory=lambda: {RoomType.TOILET: RoomType.BEDROOM}
@@ -453,6 +453,7 @@ class StyleConfig(BaseModel):
     dim_offset_min: float = 18.0
     dim_offset_max: float = 40.0
     dim_tick_inches: float = 4.0
+    show_outer_dimensions: bool = False
     stair_tread_units: int = 20
     narrow_stair_threshold_inches: float = 66.0
     stair_up_label: str = "UP"
