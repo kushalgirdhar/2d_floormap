@@ -317,6 +317,19 @@ class GeometryBuilder:
         threshold_half = threshold_t // 2
         front_open_types = set(scfg.front_open_room_types)
         open_stair_types = set(scfg.open_stair_threshold_types)
+        room_map = {r.id: r for r in layout.rooms}
+        stair_arch_pairs = {
+            tuple(sorted((r.source, r.target)))
+            for r in layout.relationships
+            if r.relationship == RelationshipType.OPEN_ARCH_CONNECTION
+        }
+        stairs_with_arch = {
+            rid
+            for r in layout.relationships
+            if r.relationship == RelationshipType.OPEN_ARCH_CONNECTION
+            for rid in (r.source, r.target)
+            if room_map.get(rid) and room_map[rid].type == RoomType.STAIRCASE
+        }
 
         walls: list[WallSegment] = []
         seen_keys: set[tuple[str, int, int, int, int]] = set()
@@ -375,10 +388,15 @@ class GeometryBuilder:
             )
 
         def _is_open_stair_pair(a: SolvedRoom, b: SolvedRoom) -> bool:
-            return (
-                (a.type in open_stair_types and b.type == RoomType.STAIRCASE)
-                or (b.type in open_stair_types and a.type == RoomType.STAIRCASE)
-            )
+            if a.type == RoomType.STAIRCASE:
+                stair_r, other_r = a, b
+            elif b.type == RoomType.STAIRCASE:
+                stair_r, other_r = b, a
+            else:
+                return False
+            if stair_r.id in stairs_with_arch:
+                return tuple(sorted((a.id, b.id))) in stair_arch_pairs
+            return other_r.type in open_stair_types
 
         def _add_shared_edges(a: SolvedRoom, b: SolvedRoom) -> None:
             segs_a = room_segs[a.id]
@@ -468,6 +486,43 @@ class GeometryBuilder:
                                 )
 
         rooms = layout.rooms
+        open_set = set(layout.open_sides)
+        padded_interior = unary_union(
+            [
+                box(rc.x - int_t, rc.y - int_t, rc.x2 + int_t, rc.y2 + int_t)
+                for rm in rooms
+                for rc in rm.all_rects
+            ]
+        ) if rooms else box(0, 0, 0, 0)
+        interior_free = box(ext_t, ext_t, plot_w - ext_t, plot_l - ext_t).difference(padded_interior)
+        free_comps = list(interior_free.geoms) if hasattr(interior_free, "geoms") else [interior_free]
+        outdoor_geoms = [
+            fg
+            for fg in free_comps
+            if not fg.is_empty
+            and fg.area > 1.0
+            and (
+                (PlotSide.FRONT in open_set and fg.bounds[3] >= plot_l - ext_t - 1e-6)
+                or (PlotSide.REAR in open_set and fg.bounds[1] <= ext_t + 1e-6)
+                or (PlotSide.LEFT in open_set and fg.bounds[0] <= ext_t + 1e-6)
+                or (PlotSide.RIGHT in open_set and fg.bounds[2] >= plot_w - ext_t - 1e-6)
+            )
+        ]
+
+        def _is_outdoor_pocket(seg: _BoundarySeg) -> bool:
+            if not outdoor_geoms:
+                return False
+            probe = ext_t + int_t
+            if seg.side == "left":
+                pbox = box(max(ext_t, seg.fixed - probe), seg.start, seg.fixed, seg.end)
+            elif seg.side == "right":
+                pbox = box(seg.fixed, seg.start, min(plot_w - ext_t, seg.fixed + probe), seg.end)
+            elif seg.side == "top":
+                pbox = box(seg.start, max(ext_t, seg.fixed - probe), seg.end, seg.fixed)
+            else:
+                pbox = box(seg.start, seg.fixed, seg.end, min(plot_l - ext_t, seg.fixed + probe))
+            return any(og.intersects(pbox) and og.intersection(pbox).area > 1e-6 for og in outdoor_geoms)
+
         # 1. Shared edges across all room pairs
         for i in range(len(rooms)):
             for j in range(i + 1, len(rooms)):
@@ -495,7 +550,7 @@ class GeometryBuilder:
                         if not uncovered:
                             continue
                         has_neighbor = _poly_on_other_side(room_polys_units, r.id, seg, ext_t)
-                        inset_t = ext_t if (seg.fixed >= ext_t and not has_neighbor) else int_t
+                        inset_t = ext_t if (seg.fixed >= ext_t and not has_neighbor and _is_outdoor_pocket(seg)) else int_t
                         for us, ue in uncovered:
                             _add_wall(
                                 WallKind.EXTERNAL if inset_t == ext_t else WallKind.INTERNAL,
@@ -527,7 +582,7 @@ class GeometryBuilder:
                         if not uncovered:
                             continue
                         has_neighbor = _poly_on_other_side(room_polys_units, r.id, seg, ext_t)
-                        inset_t = ext_t if (plot_w - seg.fixed >= ext_t and not has_neighbor) else int_t
+                        inset_t = ext_t if (plot_w - seg.fixed >= ext_t and not has_neighbor and _is_outdoor_pocket(seg)) else int_t
                         for us, ue in uncovered:
                             _add_wall(
                                 WallKind.EXTERNAL if inset_t == ext_t else WallKind.INTERNAL,
@@ -559,7 +614,7 @@ class GeometryBuilder:
                         if not uncovered:
                             continue
                         has_neighbor = _poly_on_other_side(room_polys_units, r.id, seg, ext_t)
-                        inset_t = ext_t if (seg.fixed >= ext_t and not has_neighbor) else int_t
+                        inset_t = ext_t if (seg.fixed >= ext_t and not has_neighbor and _is_outdoor_pocket(seg)) else int_t
                         for us, ue in uncovered:
                             _add_wall(
                                 WallKind.EXTERNAL if inset_t == ext_t else WallKind.INTERNAL,
@@ -605,7 +660,7 @@ class GeometryBuilder:
                         if not uncovered:
                             continue
                         has_neighbor = _poly_on_other_side(room_polys_units, r.id, seg, ext_t)
-                        inset_t = ext_t if (plot_l - seg.fixed >= ext_t and not has_neighbor) else int_t
+                        inset_t = ext_t if (plot_l - seg.fixed >= ext_t and not has_neighbor and _is_outdoor_pocket(seg)) else int_t
                         for us, ue in uncovered:
                             _add_wall(
                                 WallKind.EXTERNAL if inset_t == ext_t else WallKind.INTERNAL,
@@ -619,6 +674,51 @@ class GeometryBuilder:
                                 exterior_side=PlotSide.FRONT if inset_t == ext_t else None,
                                 is_dashed=is_open_front,
                             )
+
+        # Seal small interior pockets between outer boundary walls on closed neighbor sides
+        open_sides = set(layout.open_sides)
+        for side, orient, fixed_lo, fixed_hi in (
+            (PlotSide.LEFT, "vertical", 0, ext_t),
+            (PlotSide.RIGHT, "vertical", plot_w - ext_t, plot_w),
+            (PlotSide.REAR, "horizontal", 0, ext_t),
+        ):
+            if side in open_sides:
+                continue
+            ext_side_walls = sorted(
+                (
+                    w
+                    for w in walls
+                    if w.exterior_side == side
+                    and w.orientation == orient
+                    and (
+                        w.x1 == fixed_lo and w.x2 == fixed_hi
+                        if orient == "vertical"
+                        else w.y1 == fixed_lo and w.y2 == fixed_hi
+                    )
+                ),
+                key=lambda w: w.y1 if orient == "vertical" else w.x1,
+            )
+            if len(ext_side_walls) < 2:
+                continue
+            spans = [
+                (w.y1, w.y2) if orient == "vertical" else (w.x1, w.x2)
+                for w in ext_side_walls
+            ]
+            merged: list[tuple[int, int]] = []
+            for s, e in spans:
+                if merged and s <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+                else:
+                    merged.append((s, e))
+            for idx in range(len(merged) - 1):
+                gap_s = merged[idx][1]
+                gap_e = merged[idx + 1][0]
+                if gap_e <= gap_s:
+                    continue
+                if orient == "vertical":
+                    _add_wall(WallKind.EXTERNAL, "vertical", fixed_lo, gap_s, fixed_hi, gap_e, ext_t, [], exterior_side=side)
+                else:
+                    _add_wall(WallKind.EXTERNAL, "horizontal", gap_s, fixed_lo, gap_e, fixed_hi, ext_t, [], exterior_side=side)
 
         return walls
 
@@ -694,7 +794,11 @@ class GeometryBuilder:
                     catalog.get(ra.type).door_width or ocfg.room_door_width,
                     catalog.get(rb.type).door_width or ocfg.room_door_width,
                 )
-            min_door = min(desired_w, ocfg.service_door_width)
+            min_door = (
+                min(desired_w, ocfg.room_door_width)
+                if (desired_w >= ocfg.room_door_width and avail >= ocfg.room_door_width)
+                else min(desired_w, ocfg.service_door_width)
+            )
             if avail < min_door:
                 if rel.mandatory:
                     unplaced.append((ra.id, rb.id))
@@ -1107,6 +1211,7 @@ def build_door_symbols(
     doors: list[DoorOpening],
     style: StyleConfig | None = None,
     show_tags: bool = True,
+    room_map: dict[str, SolvedRoom] | None = None,
 ) -> list[LinePrimitive | ArcPrimitive | TextPrimitive]:
     """Generate CAD door leaf + 90-degree swing arc (or dashed arch)."""
     st = style or StyleConfig()
@@ -1149,6 +1254,19 @@ def build_door_symbols(
             continue
 
         is_horizontal = (x2 - x1) >= (y2 - y1)
+        swing_in_micro = False
+        if room_map and len(d.connected_rooms) >= 2:
+            # Flip door tag onto parent side when swinging into micro or compact utility/puja rooms
+            target_r = room_map.get(d.connected_rooms[1])
+            if target_r is not None:
+                tw_in = units_to_inches(target_r.width)
+                th_in = units_to_inches(target_r.length)
+                if (tw_in < 44.0 and th_in < 44.0) or (
+                    target_r.type in (RoomType.TOILET, RoomType.PUJA)
+                    and min(tw_in, th_in) < 60.0
+                    and max(tw_in, th_in) < 72.0
+                ):
+                    swing_in_micro = True
         if is_horizontal:
             hx = x2 if d.hinge_at_end else x1
             latch_x = x1 if d.hinge_at_end else x2
@@ -1161,7 +1279,10 @@ def build_door_symbols(
             else:
                 sweep = 0 if d.hinge_at_end else 1
             tag_x = (x1 + x2) / 2.0
-            tag_y = hy + (11.0 if d.opening_direction == "south" else -7.0)
+            if swing_in_micro:
+                tag_y = y1 - 6.0 if d.opening_direction == "south" else y2 + 9.0
+            else:
+                tag_y = hy + (11.0 if d.opening_direction == "south" else -7.0)
         else:
             hx = x2 if d.opening_direction == "east" else x1
             hy = y2 if d.hinge_at_end else y1
@@ -1173,7 +1294,10 @@ def build_door_symbols(
                 sweep = 0 if d.hinge_at_end else 1
             else:
                 sweep = 1 if d.hinge_at_end else 0
-            tag_x = hx + (12.0 if d.opening_direction == "east" else -12.0)
+            if swing_in_micro:
+                tag_x = x1 - 9.0 if d.opening_direction == "east" else x2 + 9.0
+            else:
+                tag_x = hx + (12.0 if d.opening_direction == "east" else -12.0)
             tag_y = (y1 + y2) / 2.0
 
         out.append(
@@ -1206,6 +1330,7 @@ def build_window_symbols(
     windows: list[WindowOpening],
     style: StyleConfig | None = None,
     show_tags: bool = True,
+    room_map: dict[str, SolvedRoom] | None = None,
 ) -> list[LinePrimitive | TextPrimitive]:
     """Generate CAD multi-line window and ventilator symbols."""
     st = style or StyleConfig()
@@ -1217,6 +1342,9 @@ def build_window_symbols(
         x2 = units_to_inches(win.x2)
         y2 = units_to_inches(win.y2)
         is_horizontal = (x2 - x1) >= (y2 - y1)
+        host = room_map.get(win.room_id) if room_map else None
+        other = room_map.get(win.exterior_or_ots) if (room_map and win.exterior_or_ots != "exterior") else None
+        prefer_host_side = other is not None and other.type == RoomType.OTS
 
         if is_horizontal:
             ym = (y1 + y2) / 2.0
@@ -1225,7 +1353,12 @@ def build_window_symbols(
             out.append(LinePrimitive(x1, y1, x1, y2, stroke=st.window_jamb_color, stroke_width=st.window_stroke_width, layer="WINDOWS"))
             out.append(LinePrimitive(x2, y1, x2, y2, stroke=st.window_jamb_color, stroke_width=st.window_stroke_width, layer="WINDOWS"))
             if show_tags:
-                tag_y = y1 - 4.0 if y1 <= 12.0 else y2 + 9.0
+                if host is not None:
+                    host_cy = units_to_inches(host.y + host.y2) / 2.0
+                    host_above = host_cy < ym
+                    tag_y = (y1 - 4.0 if host_above else y2 + 9.0) if prefer_host_side else (y2 + 9.0 if host_above else y1 - 4.0)
+                else:
+                    tag_y = y1 - 4.0 if y1 <= 12.0 else y2 + 9.0
                 out.append(TextPrimitive((x1 + x2) / 2.0, tag_y, win.tag, font_size=st.tag_font_size, fill=st.label_color, bold=True, layer="WINDOWS"))
         else:
             xm = (x1 + x2) / 2.0
@@ -1234,7 +1367,12 @@ def build_window_symbols(
             out.append(LinePrimitive(x1, y1, x2, y1, stroke=st.window_jamb_color, stroke_width=st.window_stroke_width, layer="WINDOWS"))
             out.append(LinePrimitive(x1, y2, x2, y2, stroke=st.window_jamb_color, stroke_width=st.window_stroke_width, layer="WINDOWS"))
             if show_tags:
-                tag_x = x1 - 7.0 if x1 <= 12.0 else x2 + 7.0
+                if host is not None:
+                    host_cx = units_to_inches(host.x + host.x2) / 2.0
+                    host_left = host_cx < xm
+                    tag_x = (x1 - 7.0 if host_left else x2 + 7.0) if prefer_host_side else (x2 + 7.0 if host_left else x1 - 7.0)
+                else:
+                    tag_x = x1 - 7.0 if x1 <= 12.0 else x2 + 7.0
                 out.append(TextPrimitive(tag_x, (y1 + y2) / 2.0 + 2.0, win.tag, font_size=st.tag_font_size, fill=st.label_color, bold=True, layer="WINDOWS"))
 
     return out
@@ -1272,7 +1410,7 @@ def build_staircase_symbols(
             out.append(LinePrimitive(cx, y2 - 6.0, cx, y1 + 8.0, stroke=st.stair_arrow_color, stroke_width=0.8, layer="STAIRS"))
             out.append(LinePrimitive(cx - 4.0, y1 + 14.0, cx, y1 + 8.0, stroke=st.stair_arrow_color, stroke_width=0.8, layer="STAIRS"))
             out.append(LinePrimitive(cx + 4.0, y1 + 14.0, cx, y1 + 8.0, stroke=st.stair_arrow_color, stroke_width=0.8, layer="STAIRS"))
-            out.append(TextPrimitive(cx, y2 - 10.0, st.stair_up_label, font_size=st.stair_font_size, fill=st.label_color, bold=True, layer="STAIRS"))
+            out.append(TextPrimitive(cx, y2 - 12.0, st.stair_up_label, font_size=st.stair_font_size, fill=st.label_color, bold=True, layer="STAIRS"))
             continue
 
         # 2. Wide shallow staircase -> L-shaped horizontal + turn
@@ -1287,7 +1425,8 @@ def build_staircase_symbols(
             ym = (y1 + y2) / 2.0
             out.append(LinePrimitive(x1 + 6.0, ym, split_x + landing_w * 0.5, ym, stroke=st.stair_arrow_color, stroke_width=0.8, layer="STAIRS"))
             out.append(LinePrimitive(split_x + landing_w * 0.5, ym, split_x + landing_w * 0.5, y1 + 8.0, stroke=st.stair_arrow_color, stroke_width=0.8, layer="STAIRS"))
-            out.append(TextPrimitive(x1 + 14.0, ym - 4.0, st.stair_up_label, font_size=st.stair_font_size, fill=st.label_color, bold=True, layer="STAIRS"))
+            up_x = min(split_x - 10.0, max(x1 + 22.0, (x1 + split_x) * 0.5))
+            out.append(TextPrimitive(up_x, ym - 5.0, st.stair_up_label, font_size=st.stair_font_size, fill=st.label_color, bold=True, layer="STAIRS"))
             continue
 
         # 3. Classic U-shaped dog-leg / winder staircase
@@ -1377,24 +1516,104 @@ def build_room_labels(
     style: StyleConfig | None = None,
     gate_room_id: str | None = None,
     gate_leaf_len: float = 0.0,
+    doors: list[DoorOpening] | None = None,
+    windows: list[WindowOpening] | None = None,
 ) -> list[TextPrimitive]:
     """Generate centered serif room labels auto-fitted inside clear room boundaries."""
     st = style or StyleConfig()
     out: list[TextPrimitive] = []
+    room_map = {rm.id: rm for rm in rooms}
     for r in rooms:
         if r.type == RoomType.STAIRCASE:
             continue
-        cx = units_to_inches(r.x + r.x2) / 2.0
-        cy = units_to_inches(r.y + r.y2) / 2.0
+        rx1 = units_to_inches(r.x)
+        ry1 = units_to_inches(r.y)
+        rx2 = units_to_inches(r.x2)
+        ry2 = units_to_inches(r.y2)
+        cx = (rx1 + rx2) / 2.0
+        cy = (ry1 + ry2) / 2.0
         w_in = units_to_inches(r.width)
         h_in = units_to_inches(r.length)
 
+        # Nudge room labels in compact rooms clear of intruding inward door swings and O.T.S. window tags
+        clear_w_in = w_in
+        clear_h_in = h_in
+        if (doors or windows) and (w_in < 110.0 or h_in < 90.0):
+            clear_x1, clear_x2 = rx1 + 4.0, rx2 - 4.0
+            clear_y1, clear_y2 = ry1 + 4.0, ry2 - 4.0
+            for d in (doors or ()):
+                if d.is_arch or r.id not in d.connected_rooms:
+                    continue
+                dx1, dy1 = units_to_inches(d.x1), units_to_inches(d.y1)
+                dx2, dy2 = units_to_inches(d.x2), units_to_inches(d.y2)
+                dw = units_to_inches(d.width)
+                if d.opening_direction == "south":
+                    sx1, sy1, sx2, sy2 = dx1, dy2, dx2, dy2 + dw
+                elif d.opening_direction == "north":
+                    sx1, sy1, sx2, sy2 = dx1, dy1 - dw, dx2, dy1
+                elif d.opening_direction == "east":
+                    sx1, sy1, sx2, sy2 = dx2, dy1, dx2 + dw, dy2
+                else:
+                    sx1, sy1, sx2, sy2 = dx1 - dw, dy1, dx1, dy2
+                ix1, iy1 = max(rx1, sx1), max(ry1, sy1)
+                ix2, iy2 = min(rx2, sx2), min(ry2, sy2)
+                if ix2 - ix1 <= 4.0 or iy2 - iy1 <= 4.0:
+                    continue
+                left_free = sx1 - rx1
+                right_free = rx2 - sx2
+                top_free = sy1 - ry1
+                bot_free = ry2 - sy2
+                best_horiz = max(left_free, right_free)
+                best_vert = max(top_free, bot_free)
+                if best_horiz >= best_vert and best_horiz >= 14.0:
+                    if right_free >= left_free:
+                        clear_x1 = max(clear_x1, sx2 + 2.0)
+                    else:
+                        clear_x2 = min(clear_x2, sx1 - 2.0)
+                elif best_vert >= 12.0:
+                    if bot_free >= top_free:
+                        clear_y1 = max(clear_y1, sy2 + 2.0)
+                    else:
+                        clear_y2 = min(clear_y2, sy1 - 2.0)
+            for win in (windows or ()):
+                if win.room_id != r.id or win.exterior_or_ots == "exterior":
+                    continue
+                other_r = room_map.get(win.exterior_or_ots)
+                if other_r is None or other_r.type != RoomType.OTS:
+                    continue
+                wx1, wy1 = units_to_inches(win.x1), units_to_inches(win.y1)
+                wx2, wy2 = units_to_inches(win.x2), units_to_inches(win.y2)
+                if (wx2 - wx1) >= (wy2 - wy1):
+                    if cy < (wy1 + wy2) / 2.0:
+                        clear_y2 = min(clear_y2, wy1 - 12.0)
+                    else:
+                        clear_y1 = max(clear_y1, wy2 + 12.0)
+                else:
+                    if cx < (wx1 + wx2) / 2.0:
+                        clear_x2 = min(clear_x2, wx1 - 12.0)
+                    else:
+                        clear_x1 = max(clear_x1, wx2 + 12.0)
+            if clear_x2 - clear_x1 >= 14.0:
+                cx = (clear_x1 + clear_x2) / 2.0
+                clear_w_in = clear_x2 - clear_x1
+            if clear_y2 - clear_y1 >= 12.0:
+                cy = (clear_y1 + clear_y2) / 2.0
+                clear_h_in = clear_y2 - clear_y1
+
+        avail_w = max(16.0, clear_w_in * 0.85)
         lines = r.label.split("\n")
-        longest = max(len(line) for line in lines) if lines else 8
+        title_len = len(lines[0]) if lines else 8
+        dim_len = max((len(l) for l in lines[1:]), default=title_len)
+        height_cap = max(st.base_font_min * 0.85, clear_h_in * 0.25)
         font_sz = min(
             st.base_font_max,
-            max(st.base_font_min, (w_in * 0.78) / max(1, longest * 0.58)),
-            h_in * 0.25,
+            max(st.base_font_min * 0.9, avail_w / max(1, title_len * 0.58)),
+            height_cap,
+        )
+        dim_sz = min(
+            font_sz * 0.95,
+            max(st.base_font_min * 0.8, avail_w / max(1, dim_len * 0.56)),
+            height_cap * 0.95,
         )
 
         # Keep front entrance room label cleanly above inward Main Gate swing arcs
@@ -1407,7 +1626,7 @@ def build_room_labels(
             out.append(TextPrimitive(cx, cy + font_sz * 0.35, lines[0], font_size=font_sz, fill=st.label_color, layer="LABELS"))
         else:
             out.append(TextPrimitive(cx, cy - font_sz * 0.25, lines[0], font_size=font_sz, fill=st.label_color, layer="LABELS"))
-            out.append(TextPrimitive(cx, cy + font_sz * 1.05, lines[1], font_size=font_sz * 0.95, fill=st.label_color, layer="LABELS"))
+            out.append(TextPrimitive(cx, cy + font_sz * 1.0, lines[1], font_size=dim_sz, fill=st.label_color, layer="LABELS"))
 
     return out
 
@@ -1609,9 +1828,10 @@ def build_all_symbols(
     gate_geom = _select_main_gate_geometry(geom, st)
     gate_room_id = gate_geom[0].id if gate_geom is not None else None
     gate_leaf_len = gate_geom[5] if gate_geom is not None else 0.0
+    room_map = {r.id: r for r in geom.layout.rooms}
     return SymbolBundle(
-        doors=build_door_symbols(geom.doors, style=st, show_tags=show_tags),
-        windows=build_window_symbols(geom.windows, style=st, show_tags=show_tags),
+        doors=build_door_symbols(geom.doors, style=st, show_tags=show_tags, room_map=room_map),
+        windows=build_window_symbols(geom.windows, style=st, show_tags=show_tags, room_map=room_map),
         stairs=build_staircase_symbols(geom.layout.rooms, geom.layout.staircases, style=st),
         dimensions=build_dimension_lines(geom, style=st),
         labels=build_room_labels(
@@ -1619,6 +1839,8 @@ def build_all_symbols(
             style=st,
             gate_room_id=gate_room_id,
             gate_leaf_len=gate_leaf_len,
+            doors=geom.doors,
+            windows=geom.windows,
         ),
         extras=build_extra_cad_symbols(geom, style=st),
     )

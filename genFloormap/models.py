@@ -207,6 +207,7 @@ class RoomRuleConfig(BaseModel):
     minimum_width: int = Field(gt=0)
     minimum_length: int = Field(gt=0)
     max_dimension: int | None = Field(default=None, gt=0)
+    max_width_plot_ratio: float | None = Field(default=None, gt=0.0, le=1.0)
     preferred_aspect_ratio_max: float = Field(default=2.5, gt=1.0)
     requires_access: bool = True
     requires_natural_light: bool = False
@@ -241,6 +242,9 @@ class RelationshipTemplatesConfig(BaseModel):
     primary_hub_labels: list[str] = Field(
         default_factory=lambda: ["LOBBY", "LIVING ROOM"]
     )
+    lobby_door_hub_types: list[RoomType] = Field(
+        default_factory=lambda: [RoomType.LIVING_ROOM, RoomType.DINING_ROOM]
+    )
     non_adjacent_same_types: list[RoomType] = Field(
         default_factory=lambda: [
             RoomType.TOILET,
@@ -248,6 +252,9 @@ class RelationshipTemplatesConfig(BaseModel):
             RoomType.KITCHEN,
             RoomType.STORE,
         ]
+    )
+    non_adjacent_pairs: list[tuple[RoomType, RoomType]] = Field(
+        default_factory=lambda: [(RoomType.PUJA, RoomType.TOILET)]
     )
     wall_partner_rules: dict[RoomType, RoomType] = Field(
         default_factory=lambda: {RoomType.TOILET: RoomType.BEDROOM}
@@ -312,14 +319,23 @@ class SolverWeightsConfig(BaseModel):
     zone_miss_penalty: int = 1200
     preferred_rel_penalty: int = 80
     space_fill_reward: int = 24
-    secondary_space_fill_reward: int = 20
-    ots_space_fill_reward: int = 6
+    secondary_space_fill_reward: int = 18
+    ots_space_fill_reward: int = 12
     zone_anchor_weight: int = 2
     flush_edge_reward: int = 18
+    rear_edge_fill_weight: int = 18
+    front_edge_fill_weight: int = 14
+    left_edge_fill_weight: int = 8
+    right_edge_fill_weight: int = 8
     ventilation_miss_penalty: int = 1200
     center_hub_weight: int = 3
     same_type_touch_penalty: int = 5000
-    wall_partner_miss_penalty: int = 3500
+    non_adjacent_pair_penalty: int = 2800
+    wall_partner_miss_penalty: int = 9000
+    sibling_area_balance_weight: int = 12
+    over_cap_penalty: int = 8
+    avoid_front_edge_penalty: int = 1800
+    comfort_dimension_penalty: int = 900
 
 
 class SolverConfig(BaseModel):
@@ -331,8 +347,17 @@ class SolverConfig(BaseModel):
     area_scale_max: float = 1.35
     snap_units: int = 6
     min_adjacency_overlap_units: int = 24
+    min_entrance_overlap_units: int = 84
+    min_habitable_door_overlap_units: int = 78
     min_ventilation_overlap_units: int = 24
     min_non_adjacent_gap_units: int = 144
+    full_width_split_min_plot_width: int = 672
+    bedroom_off_front_min_plot_length: int = 720
+    fill_reward_target_multiplier: float = 1.35
+    min_comfort_dimension_units: int = 84
+    large_plot_comfort_min_area: int = 650000
+    large_plot_comfort_dimension_units: int = 96
+    outer_edge_sliver_relax_units: int = 72
     staircase_max_width: int = 264
     staircase_max_length: int = 288
     trap_aspect_ratio_max: float = 4.0
@@ -340,6 +365,7 @@ class SolverConfig(BaseModel):
     void_shaping_max_passes: int = 4
     enable_void_shaping: bool = True
     min_extension_width_units: int = 72
+    min_perimeter_wing_width_units: int = 48
     shape_flexible_room_types: list[RoomType] = Field(
         default_factory=lambda: [
             RoomType.LOBBY,
@@ -367,18 +393,24 @@ class SolverConfig(BaseModel):
     front_anchored_room_types: list[RoomType] = Field(
         default_factory=lambda: [RoomType.PORCH, RoomType.LOBBY, RoomType.LIVING_ROOM]
     )
+    avoid_front_edge_room_types: list[RoomType] = Field(
+        default_factory=lambda: [RoomType.TOILET, RoomType.STORE, RoomType.BEDROOM, RoomType.OTS]
+    )
+    min_comfort_dimension_room_types: list[RoomType] = Field(
+        default_factory=lambda: [RoomType.TOILET, RoomType.PUJA, RoomType.OTS]
+    )
     expandable_room_types: list[RoomType] = Field(
         default_factory=lambda: [
             RoomType.LOBBY,
             RoomType.LIVING_ROOM,
             RoomType.DINING_ROOM,
             RoomType.BEDROOM,
-            RoomType.KITCHEN,
             RoomType.PORCH,
         ]
     )
     secondary_expandable_room_types: list[RoomType] = Field(
         default_factory=lambda: [
+            RoomType.KITCHEN,
             RoomType.TOILET,
             RoomType.STORE,
             RoomType.PUJA,

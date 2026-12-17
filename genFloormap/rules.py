@@ -314,10 +314,15 @@ def infer_default_relationships(
             _add(anchor.id, extra_rec.id, RelationshipType.OPEN_ARCH_CONNECTION, mandatory=True)
             connected_spine.add(extra_rec.id)
 
+    lobby_door_hubs = set(tmpl.lobby_door_hub_types)
+    has_lobby_hub = primary_hub is not None and primary_hub.type == RoomType.LOBBY
     if primary_hub:
         for extra_hub in hubs:
             if extra_hub.id != primary_hub.id:
-                _add(primary_hub.id, extra_hub.id, RelationshipType.OPEN_ARCH_CONNECTION, mandatory=True)
+                hub_rel = RelationshipType.OPEN_ARCH_CONNECTION
+                if primary_hub.type == RoomType.LOBBY and extra_hub.type in lobby_door_hubs:
+                    hub_rel = RelationshipType.DOOR_CONNECTION
+                _add(primary_hub.id, extra_hub.id, hub_rel, mandatory=True)
                 connected_spine.add(extra_hub.id)
 
     # Prefer primary_hub (e.g. Hall) ahead of secondary hubs when resolving parent_priority
@@ -381,7 +386,9 @@ def infer_default_relationships(
             used_parents_by_child_type.setdefault(req.type, []).append(parent.id)
             rel_type = att_rule.relationship if att_rule else RelationshipType.DOOR_CONNECTION
             is_mand = att_rule.mandatory if att_rule else True
-            if (req.type, parent.type) in open_arch_child_parent_pairs:
+            if parent.type == RoomType.LOBBY and req.type in lobby_door_hubs:
+                rel_type = RelationshipType.DOOR_CONNECTION
+            elif (req.type, parent.type) in open_arch_child_parent_pairs and not has_lobby_hub:
                 rel_type = RelationshipType.OPEN_ARCH_CONNECTION
             _add(parent.id, req.id, rel_type, mandatory=is_mand)
 
@@ -423,6 +430,27 @@ class ArchitecturalRulesEngine:
         min_w = req.min_width if req.min_width is not None else cfg.minimum_width
         min_l = req.min_length if req.min_length is not None else cfg.minimum_length
         return min_w, min_l, cfg
+
+    def effective_width_plot_cap(
+        self,
+        cfg: RoomRuleConfig,
+        plot_width: int,
+        ext_t: int,
+        min_w: int,
+        min_l: int,
+        room_count: int,
+    ) -> int | None:
+        """Return snapped max horizontal width for `cfg` on wide plots, or None."""
+        scfg = self.catalog.solver_config
+        if cfg.max_width_plot_ratio is None or room_count < 4:
+            return None
+        if plot_width < scfg.full_width_split_min_plot_width:
+            return None
+        inner_w = max(1, plot_width - 2 * ext_t)
+        snap = max(1, scfg.snap_units)
+        raw = int((inner_w * cfg.max_width_plot_ratio) // snap) * snap
+        cap = max(min_w, min_l, raw)
+        return cap if cap < inner_w else None
 
     def resolved_relationships(self, spec: PlotSpec) -> list[RelationshipRule]:
         """Return explicit + inferred architectural relationship rules."""
