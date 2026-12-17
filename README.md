@@ -2,8 +2,6 @@
 
 A deterministic, zero-ML Python engine for generating **2D Indian residential CAD floor plans** (`.svg`, `.png`, `.pdf`, `.dxf`) from **plot dimensions + room names**, structured JSON specifications, or dataset entries.
 
-Built purely with **computational geometry, constraint programming, graph topology, and vector drafting**—no machine learning, diffusion, or computer vision models are used.
-
 ---
 
 ## Demo Output
