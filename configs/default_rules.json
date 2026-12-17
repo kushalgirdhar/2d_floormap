@@ -379,7 +379,8 @@
     "primary_hub_labels": ["LOBBY", "LIVING ROOM"],
     "non_adjacent_same_types": ["toilet", "puja", "kitchen", "store"],
     "non_adjacent_pairs": [
-      ["puja", "toilet"]
+      ["puja", "toilet"],
+      ["ots", "porch"]
     ],
     "wall_partner_rules": {
       "toilet": "bedroom"
