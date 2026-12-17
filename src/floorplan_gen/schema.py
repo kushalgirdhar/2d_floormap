@@ -123,7 +123,7 @@ class RelationshipTemplatesConfig(BaseModel):
         ]
     )
     non_adjacent_pairs: list[tuple[RoomType, RoomType]] = Field(
-        default_factory=lambda: [(RoomType.PUJA, RoomType.TOILET)]
+        default_factory=lambda: [(RoomType.PUJA, RoomType.TOILET), (RoomType.OTS, RoomType.PORCH)]
     )
     wall_partner_rules: dict[RoomType, RoomType] = Field(
         default_factory=lambda: {RoomType.TOILET: RoomType.BEDROOM}

@@ -206,6 +206,20 @@ def _violates_same_type_gap(
     return False
 
 
+def _bridge_violates_gap(
+    room: SolvedRoom,
+    new_rects: list[RoomRect],
+    layout: SolvedLayout,
+    rules_engine: ArchitecturalRulesEngine,
+    allow_same_type: bool = False,
+) -> bool:
+    """True if any bridged wing rectangle violates restricted same-type or non-adjacent pair gaps."""
+    return any(
+        _violates_same_type_gap(room, rc, layout, rules_engine, allow_same_type=allow_same_type)
+        for rc in new_rects
+    )
+
+
 def _widen_rooms_flat(
     layout: SolvedLayout,
     req_by_id: dict[str, RoomRequirement],
@@ -508,6 +522,8 @@ def _absorb_voids_into_wings(
                     )
                     if new_rects is None:
                         continue
+                    if _bridge_violates_gap(room, new_rects, layout, rules_engine):
+                        continue
                     # Score: outer-edge pocket first, full-edge flush match, hub/porch priority, bridge span
                     span = max(
                         min(hrc.y2, vr.y2) - max(hrc.y, vr.y)
@@ -680,8 +696,7 @@ def _eliminate_interior_holes(
                     )
                     if new_rects is None:
                         continue
-                    probe = room.model_copy(update={"rects": [*room.all_rects, *new_rects]})
-                    if not _violates_same_type_gap(probe, vr, layout, rules_engine):
+                    if not _bridge_violates_gap(room, new_rects, layout, rules_engine):
                         room.rects = [*room.all_rects, *new_rects]
                         absorbed = True
                         break
@@ -735,7 +750,7 @@ def _eliminate_interior_holes(
                                 )
                                 if new_rects is None:
                                     continue
-                                if not _violates_same_type_gap(room, vr, layout, rules_engine):
+                                if not _bridge_violates_gap(room, new_rects, layout, rules_engine):
                                     room.rects = [*room.all_rects, *new_rects]
                                     absorbed = True
                                     break
@@ -757,7 +772,9 @@ def _eliminate_interior_holes(
                     new_rects = _try_bridge_rect(
                         hrc, vr, int_t, min(vr.width, vr.length), layout, room.id, open_arch_neighbors.get(room.id, set())
                     )
-                    if new_rects is not None and not _violates_same_type_gap(room, vr, layout, rules_engine, allow_same_type=True):
+                    if new_rects is not None and not _bridge_violates_gap(
+                        room, new_rects, layout, rules_engine, allow_same_type=True
+                    ):
                         room.rects = [*room.all_rects, *new_rects]
                         absorbed = True
                         break
