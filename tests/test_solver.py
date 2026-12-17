@@ -167,6 +167,7 @@ def test_large_plots_fill_space_without_dead_voids_between_toilets():
         by_id = {r.id: r for r in layout.rooms}
         t1, t2 = by_id["toilet_1"], by_id["toilet_2"]
         assert _shared_wall_span(t1, t2, layout.internal_wall_thickness) == 0
+        assert _shared_wall_span(by_id["ots"], by_id["porch"], layout.internal_wall_thickness) == 0
 
         # If two toilets share an axis band, their separation must accommodate a real room (>= min_gap)
         y_overlap = min(t1.y + t1.length, t2.y + t2.length) - max(t1.y, t2.y)
@@ -179,7 +180,7 @@ def test_large_plots_fill_space_without_dead_voids_between_toilets():
             assert y_gap >= min_gap, f"{plot_str}: narrow trapped Y gap {y_gap} < {min_gap}"
 
         # Total room area should fill the plot without unutilized exterior notches or dead voids
-        fill_ratio = sum(r.width * r.length for r in layout.rooms) / (spec.width * spec.length)
+        fill_ratio = sum(rc.width * rc.length for r in layout.rooms for rc in r.all_rects) / (spec.width * spec.length)
         assert fill_ratio >= 0.85, f"{plot_str}: low plot utilization {fill_ratio:.3f}"
 
 
@@ -247,6 +248,7 @@ def test_wide_plots_prevent_full_width_room_hogging_and_enforce_entry_and_puja_r
 def test_30x40_layouts_close_perimeter_and_use_lobby_doors():
     from floorplan_gen.geometry import GeometryBuilder
     from floorplan_gen.input_parser import build_spec_from_prompt
+    from floorplan_gen.rules.engine import _shared_wall_span
 
     engine = ArchitecturalRulesEngine()
     prompts = [
@@ -306,12 +308,15 @@ def test_30x40_layouts_close_perimeter_and_use_lobby_doors():
     assert len(dining_doors) == 1
     assert not dining_doors[0].is_arch
     ots = next(r for r in wide_layout.rooms if r.type == RoomType.OTS)
+    porch = next(r for r in wide_layout.rooms if r.type == RoomType.PORCH)
     assert ots.y2 < wide_layout.plot_length - wide_layout.external_wall_thickness
+    assert _shared_wall_span(ots, porch, wide_layout.internal_wall_thickness) == 0
 
 
 def test_50x40_and_35x55_eliminate_holes_and_keep_direct_lobby_access():
     from floorplan_gen.geometry import GeometryBuilder
     from floorplan_gen.input_parser import build_spec_from_prompt
+    from floorplan_gen.rules.engine import _shared_wall_span
     from floorplan_gen.shaping import _enclosed_hole_rects
 
     engine = ArchitecturalRulesEngine()
@@ -326,8 +331,12 @@ def test_50x40_and_35x55_eliminate_holes_and_keep_direct_lobby_access():
         report = engine.validate_solved_layout(spec, layout)
         assert report.is_valid, (plot_s, [e.message for e in report.errors])
 
-        # Never invent unrequested O.T.S., and never leave enclosed dead holes inside layout
+        # Never invent unrequested O.T.S., never place O.T.S. on Porch, and never leave enclosed dead holes inside layout
         assert any(r.type == RoomType.OTS for r in layout.rooms) is expects_ots
+        if expects_ots and any(r.type == RoomType.PORCH for r in layout.rooms):
+            ots = next(r for r in layout.rooms if r.type == RoomType.OTS)
+            porch = next(r for r in layout.rooms if r.type == RoomType.PORCH)
+            assert _shared_wall_span(ots, porch, layout.internal_wall_thickness) == 0, plot_s
         assert _enclosed_hole_rects(layout) == [], (plot_s, _enclosed_hole_rects(layout))
 
         geom = GeometryBuilder(engine).build(layout).model
