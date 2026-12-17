@@ -382,3 +382,29 @@ def test_zero_gap_open_stair_side_has_no_black_wall_or_corner_stub():
     for poly in artifacts.wall_solid_polygons:
         sp = Polygon(poly.exterior, poly.interiors)
         assert sp.intersection(porch_box).area < 1e-4
+
+
+def test_trapped_interior_hole_never_creates_external_wall_or_fake_window():
+    """Verify walls around an enclosed dead pocket stay internal and never place fake vents."""
+    engine = ArchitecturalRulesEngine()
+    # Ring of 4 rooms surrounding an enclosed interior pocket [267..363, 267..363] with only FRONT open
+    layout = SolvedLayout(
+        plot_width=624,
+        plot_length=624,
+        open_sides=[PlotSide.FRONT],
+        external_wall_thickness=18,
+        internal_wall_thickness=9,
+        rooms=[
+            SolvedRoom(id="toilet", type=RoomType.TOILET, category=RoomCategory.ENCLOSED, label="TOILET", x=18, y=18, width=588, length=240),
+            SolvedRoom(id="bed_left", type=RoomType.BEDROOM, category=RoomCategory.ENCLOSED, label="BED", x=18, y=267, width=240, length=96),
+            SolvedRoom(id="bed_right", type=RoomType.BEDROOM, category=RoomCategory.ENCLOSED, label="BED", x=372, y=267, width=234, length=96),
+            SolvedRoom(id="lobby", type=RoomType.LOBBY, category=RoomCategory.CIRCULATION, label="LOBBY", x=18, y=372, width=588, length=234),
+        ],
+        relationships=[],
+    )
+    artifacts = GeometryBuilder(engine).build(layout)
+    # Toilet bottom wall at y=258 faces enclosed interior hole: must NOT become EXTERNAL or hold a ventilator
+    hole_facing_walls = [w for w in artifacts.model.walls if "toilet" in w.room_ids and w.y1 == 258]
+    assert any(w.kind == WallKind.INTERNAL and w.exterior_side is None and w.thickness == 9 for w in hole_facing_walls)
+    assert all(w.kind != WallKind.EXTERNAL and w.exterior_side is None for w in hole_facing_walls)
+    assert all(w.room_id != "toilet" for w in artifacts.model.windows)

@@ -166,3 +166,65 @@ def test_option_a_toilet_wiring_and_bedroom_wall_partner():
     )
     # 2nd toilet spreads to bedroom_2 instead of crowding lobby
     assert plan.walkable_graph.has_edge("bedroom_2", "toilet_2")
+
+
+def test_lobby_creates_door_connections_and_no_lobby_keeps_arch():
+    from floorplan_gen.schema import PlotSide
+
+    engine = ArchitecturalRulesEngine()
+
+    with_lobby = PlotSpec(
+        width=feet_to_units(30),
+        length=feet_to_units(50),
+        open_sides=[PlotSide.FRONT],
+        rooms=[
+            RoomRequirement(id="porch", type=RoomType.PORCH, allow_dimension_flex=True),
+            RoomRequirement(id="lobby", type=RoomType.LOBBY, allow_dimension_flex=True),
+            RoomRequirement(id="living_room", type=RoomType.LIVING_ROOM, allow_dimension_flex=True),
+            RoomRequirement(id="dining_room", type=RoomType.DINING_ROOM, allow_dimension_flex=True),
+            RoomRequirement(id="kitchen", type=RoomType.KITCHEN, allow_dimension_flex=True),
+            RoomRequirement(id="bedroom_1", type=RoomType.BEDROOM, allow_dimension_flex=True),
+        ],
+    )
+    topo_lobby, report_lobby = TopologyBuilder(engine).build(with_lobby)
+    assert report_lobby.is_valid
+    rels_lobby = {frozenset((r.source, r.target)): r.relationship for r in topo_lobby.relationships}
+    assert rels_lobby[frozenset(("lobby", "living_room"))] == RelationshipType.DOOR_CONNECTION
+    assert rels_lobby[frozenset(("lobby", "dining_room"))] == RelationshipType.DOOR_CONNECTION
+    assert rels_lobby[frozenset(("lobby", "kitchen"))] == RelationshipType.DOOR_CONNECTION
+    assert rels_lobby[frozenset(("lobby", "bedroom_1"))] == RelationshipType.DOOR_CONNECTION
+    assert frozenset(("dining_room", "kitchen")) not in rels_lobby
+
+    without_lobby = PlotSpec(
+        width=feet_to_units(30),
+        length=feet_to_units(50),
+        open_sides=[PlotSide.FRONT],
+        rooms=[
+            RoomRequirement(id="porch", type=RoomType.PORCH, allow_dimension_flex=True),
+            RoomRequirement(id="living_room", type=RoomType.LIVING_ROOM, allow_dimension_flex=True),
+            RoomRequirement(id="dining_room", type=RoomType.DINING_ROOM, allow_dimension_flex=True),
+            RoomRequirement(id="kitchen", type=RoomType.KITCHEN, allow_dimension_flex=True),
+            RoomRequirement(id="bedroom_1", type=RoomType.BEDROOM, allow_dimension_flex=True),
+        ],
+    )
+    topo_no_lobby, report_no_lobby = TopologyBuilder(engine).build(without_lobby)
+    assert report_no_lobby.is_valid
+    rels_no_lobby = {frozenset((r.source, r.target)): r.relationship for r in topo_no_lobby.relationships}
+    assert rels_no_lobby[frozenset(("living_room", "dining_room"))] == RelationshipType.OPEN_ARCH_CONNECTION
+    assert rels_no_lobby[frozenset(("living_room", "kitchen"))] == RelationshipType.DOOR_CONNECTION
+
+    dining_only = PlotSpec(
+        width=feet_to_units(25),
+        length=feet_to_units(45),
+        open_sides=[PlotSide.FRONT],
+        rooms=[
+            RoomRequirement(id="porch", type=RoomType.PORCH, allow_dimension_flex=True),
+            RoomRequirement(id="dining_room", type=RoomType.DINING_ROOM, allow_dimension_flex=True),
+            RoomRequirement(id="kitchen", type=RoomType.KITCHEN, allow_dimension_flex=True),
+            RoomRequirement(id="bedroom_1", type=RoomType.BEDROOM, allow_dimension_flex=True),
+        ],
+    )
+    topo_dining, report_dining = TopologyBuilder(engine).build(dining_only)
+    assert report_dining.is_valid
+    rels_dining = {frozenset((r.source, r.target)): r.relationship for r in topo_dining.relationships}
+    assert rels_dining[frozenset(("dining_room", "kitchen"))] == RelationshipType.OPEN_ARCH_CONNECTION

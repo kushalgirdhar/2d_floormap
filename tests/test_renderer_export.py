@@ -200,3 +200,87 @@ def test_custom_config_wall_and_style_overrides():
 
     dxf_doc = DXFRenderer(style=catalog.style).build_document(result.artifacts, result.symbols)
     assert dxf_doc.layers.get("WALLS").dxf.color == 2
+
+
+def test_ots_window_tags_stay_on_host_side_and_stair_only_opens_arch_parent():
+    from floorplan_gen.geometry import GeometryBuilder
+    from floorplan_gen.rules import ArchitecturalRulesEngine
+    from floorplan_gen.schema import PlotSide, RelationshipRule, RelationshipType, SolvedLayout, WallKind
+    from floorplan_gen.symbols import build_window_symbols
+
+    engine = ArchitecturalRulesEngine()
+    # Staircase touches Lobby (OPEN_ARCH) and Porch (non-arch side): only Lobby edge opens as dashed threshold
+    layout = SolvedLayout(
+        plot_width=feet_to_units(25),
+        plot_length=feet_to_units(30),
+        open_sides=[PlotSide.FRONT],
+        external_wall_thickness=18,
+        internal_wall_thickness=9,
+        rooms=[
+            SolvedRoom(
+                id="bedroom_1",
+                type=RoomType.BEDROOM,
+                category=RoomCategory.ENCLOSED,
+                label="BED ROOM",
+                x=18,
+                y=18,
+                width=264,
+                length=240,
+            ),
+            SolvedRoom(
+                id="ots",
+                type=RoomType.OTS,
+                category=RoomCategory.OPEN,
+                label="O.T.S.",
+                x=18 + 264 + 9,
+                y=18,
+                width=144,
+                length=240,
+            ),
+            SolvedRoom(
+                id="lobby",
+                type=RoomType.LOBBY,
+                category=RoomCategory.CIRCULATION,
+                label="LOBBY",
+                x=18,
+                y=18 + 240 + 9,
+                width=264,
+                length=216,
+            ),
+            SolvedRoom(
+                id="staircase",
+                type=RoomType.STAIRCASE,
+                category=RoomCategory.CIRCULATION,
+                label="STAIRCASE",
+                x=18 + 264,
+                y=18 + 240 + 9,
+                width=192,
+                length=216,
+            ),
+            SolvedRoom(
+                id="porch",
+                type=RoomType.PORCH,
+                category=RoomCategory.OPEN,
+                label="PORCH",
+                x=18,
+                y=18 + 240 + 9 + 216 + 9,
+                width=564,
+                length=210,
+            ),
+        ],
+        relationships=[
+            RelationshipRule(source="porch", target="lobby", relationship=RelationshipType.DOOR_CONNECTION),
+            RelationshipRule(source="lobby", target="bedroom_1", relationship=RelationshipType.DOOR_CONNECTION),
+            RelationshipRule(source="lobby", target="staircase", relationship=RelationshipType.OPEN_ARCH_CONNECTION),
+        ],
+    )
+    artifacts = GeometryBuilder(engine).build(layout)
+    lobby_stair = [w for w in artifacts.model.walls if set(w.room_ids) == {"lobby", "staircase"}]
+    porch_stair = [w for w in artifacts.model.walls if set(w.room_ids) == {"porch", "staircase"}]
+    assert lobby_stair and all(w.kind == WallKind.OPEN_THRESHOLD and w.is_dashed for w in lobby_stair)
+    assert porch_stair and all(w.kind == WallKind.SHARED and not w.is_dashed for w in porch_stair)
+
+    room_map = {r.id: r for r in layout.rooms}
+    win_texts = [p for p in build_window_symbols(artifacts.model.windows, room_map=room_map) if hasattr(p, "text")]
+    bed_w = next(p for p in win_texts if p.text == "W")
+    assert bed_w.x < 141.0  # Left/host side inside bedroom, not pushed inside O.T.S. (x > 145.5 in)
