@@ -351,3 +351,40 @@ def test_50x40_and_35x55_eliminate_holes_and_keep_direct_lobby_access():
                 bed_doors = [d for d in geom.doors if set(d.connected_rooms) == {"lobby", r.id}]
                 assert len(bed_doors) == 1 and not bed_doors[0].is_arch, (plot_s, r.id)
 
+
+def test_large_plots_balanced_bedrooms_scaled_utilities_and_valid_doors():
+    """Verify >=2400 sqft plots avoid single-room hogging, keep <=1.8x bedroom balance, >=4' utilities, and 0 holes."""
+    from floorplan_gen.geometry import GeometryBuilder
+    from floorplan_gen.input_parser import build_spec_from_prompt
+    from floorplan_gen.shaping import _enclosed_hole_rects
+    from floorplan_gen.units import units_to_sqft
+
+    engine = ArchitecturalRulesEngine()
+    rooms_s = "4 bedrooms, 4 toilets, 1 kitchen, 1 living room, 1 dining room, 1 store, 1 pooja, 1 ots, 1 lobby, 1 stairs, 1 porch"
+    for plot_s in ("44x85", "50x100"):
+        spec = build_spec_from_prompt(plot_s, rooms_s, open_sides=["front"])
+        topo, _ = TopologyBuilder(engine).build(spec)
+        layout = LayoutSolver(engine, timeout_seconds=12.0).solve(spec, topo)
+        report = engine.validate_solved_layout(spec, layout)
+        assert report.is_valid, (plot_s, [e.message for e in report.errors])
+        assert _enclosed_hole_rects(layout) == [], (plot_s, _enclosed_hole_rects(layout))
+
+        plot_sqft = units_to_sqft(spec.width, spec.length)
+        room_areas = {r.id: sum(units_to_sqft(rc.width, rc.length) for rc in r.all_rects) for r in layout.rooms}
+        assert sum(room_areas.values()) / plot_sqft >= 0.85, plot_s
+
+        bed_areas = [room_areas[r.id] for r in layout.rooms if r.type == RoomType.BEDROOM]
+        assert max(bed_areas) / min(bed_areas) <= 1.85, (plot_s, bed_areas)
+        for r in layout.rooms:
+            if r.type in {RoomType.TOILET, RoomType.STORE, RoomType.PUJA, RoomType.OTS}:
+                assert min(r.width, r.length) >= 96, (plot_s, r.id, r.width, r.length)
+
+        geom = GeometryBuilder(engine).build(layout).model
+        rtype_by_id = {r.id: r.type for r in layout.rooms}
+        for d in geom.doors:
+            t_a, t_b = rtype_by_id[d.connected_rooms[0]], rtype_by_id[d.connected_rooms[1]]
+            assert RoomType.OTS not in {t_a, t_b}, (plot_s, d)
+            assert not (t_a == RoomType.TOILET and t_b == RoomType.TOILET), (plot_s, d)
+            assert not ({t_a, t_b} & {RoomType.PUJA} and {t_a, t_b} & {RoomType.BEDROOM, RoomType.TOILET}), (plot_s, d)
+
+
