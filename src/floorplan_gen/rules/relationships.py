@@ -187,7 +187,13 @@ def infer_default_relationships(
                 parent = all_cands[0]
 
         if parent is None and cfg.requires_access and req.id != spine_anchor.id:
-            parent = spine_anchor
+            if req.type == RoomType.PUJA and spine_anchor.type in {RoomType.BEDROOM, RoomType.TOILET}:
+                parent = next(
+                    (c for c in ordered_candidates if c.type in {RoomType.DINING_ROOM, RoomType.LOBBY, RoomType.LIVING_ROOM, RoomType.KITCHEN}),
+                    None,
+                )
+            else:
+                parent = spine_anchor
 
         if parent is not None:
             used_parents_by_child_type.setdefault(req.type, []).append(parent.id)

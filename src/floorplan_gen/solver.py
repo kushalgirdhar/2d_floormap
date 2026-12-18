@@ -131,8 +131,8 @@ class LayoutSolver:
                 else None
             )
             room_caps[req.id] = (dim_cap, ratio_w)
-            max_w_dim = min(inner_w, dim_cap) if dim_cap is not None else inner_w
-            max_l_dim = min(inner_l, dim_cap) if dim_cap is not None else inner_l
+            max_w_dim = min(inner_w, dim_cap) if dim_cap is not None else min(inner_w, max(min_w * 2, int(inner_w * 0.45)))
+            max_l_dim = min(inner_l, dim_cap) if dim_cap is not None else min(inner_l, max(min_l * 2, int(inner_l * 0.55)))
             max_w_rat = min(inner_w, ratio_w) if ratio_w is not None else inner_w
             if req.type == RoomType.STAIRCASE and req.target_width is None:
                 max_w_dim = min(max_w_dim, scfg.staircase_max_width)
@@ -141,8 +141,15 @@ class LayoutSolver:
             total_dim_cap_area += max_w_dim * max_l_dim
             total_ratio_cap_area += max_w_rat * inner_l
 
-        hard_dim_cap = total_dim_cap_area >= int(inner_area * 1.15)
-        hard_ratio_cap = total_ratio_cap_area >= int(inner_area * 1.10)
+        is_large_plot = inner_area >= 2400 * 576
+        hard_dim_cap = False if is_large_plot else (total_dim_cap_area >= int(inner_area * 1.15))
+        hard_ratio_cap = False if plot_w <= 528 else (total_ratio_cap_area >= int(inner_area * 1.10))
+        plot_scale = max(1.0, min(2.0, (inner_area / (1200 * 576)) ** 0.5)) if is_large_plot else 1.0
+        sparse_scale = (
+            max(plot_scale, (inner_area / max(1, total_dim_cap_area)) ** 0.5)
+            if not hard_dim_cap
+            else plot_scale
+        )
         sqft_vars: dict[str, cp_model.IntVar] = {}
         max_plot_sqft = (inner_w * inner_l) // sqft_divisor + 1
 
@@ -183,19 +190,24 @@ class LayoutSolver:
                 low_dim = min(min_w, min_l)
                 dim_cap, ratio_w = room_caps[req.id]
                 max_w_bound = (
-                    min(plot_w - 2 * ext_t, scfg.staircase_max_width)
+                    min(plot_w - 2 * ext_t, int(scfg.staircase_max_width * plot_scale))
                     if req.type == RoomType.STAIRCASE and req.target_width is None
                     else (plot_w - 2 * ext_t)
                 )
                 max_l_bound = (
-                    min(plot_l - ext_t, scfg.staircase_max_length)
+                    min(plot_l - ext_t, int(scfg.staircase_max_length * plot_scale))
                     if req.type == RoomType.STAIRCASE and req.target_length is None
                     else (plot_l - ext_t)
                 )
                 is_strict_secondary = req.type in secondary_expandable_types or cfg.is_open_to_sky
-                if (hard_dim_cap or is_strict_secondary) and dim_cap is not None:
+                if hard_dim_cap and dim_cap is not None:
                     max_w_bound = min(max_w_bound, dim_cap)
                     max_l_bound = min(max_l_bound, dim_cap)
+                elif dim_cap is not None and (is_strict_secondary or is_large_plot):
+                    cap_mult = min(2.0, sparse_scale) if is_strict_secondary else min(1.65, sparse_scale)
+                    scaled_cap = int(dim_cap * cap_mult)
+                    max_w_bound = min(max_w_bound, scaled_cap)
+                    max_l_bound = min(max_l_bound, scaled_cap)
                 if hard_ratio_cap and ratio_w is not None:
                     max_w_bound = min(max_w_bound, ratio_w)
                 w = model.NewIntVar(low_dim, max_w_bound, f"w_{req.id}")
@@ -206,30 +218,48 @@ class LayoutSolver:
                 model.Add(l >= min_l).OnlyEnforceIf(ori.Not())
                 model.Add(w >= min_l).OnlyEnforceIf(ori)
                 model.Add(l >= min_w).OnlyEnforceIf(ori)
+                if is_large_plot and req.type in {RoomType.TOILET, RoomType.STORE, RoomType.PUJA, RoomType.OTS} and req.target_width is None:
+                    model.Add(w >= 96)
+                    model.Add(l >= 96)
 
                 ar_num = max(2, int(round(cfg.preferred_aspect_ratio_max * 2)))
                 model.Add(2 * w <= ar_num * l)
                 model.Add(2 * l <= ar_num * w)
 
-                # Soft guard against cramped utility rooms scaling up comfortably on larger plots
+                # Soft guard against cramped rooms & proportional scaling of ALL rooms on large plots
                 if (
-                    req.type in scfg.min_comfort_dimension_room_types
-                    and req.target_width is None
+                    req.target_width is None
                     and req.target_length is None
-                    and plot_w >= 480
                     and weights.comfort_dimension_penalty > 0
                 ):
-                    comfort_u = (
-                        scfg.large_plot_comfort_dimension_units
-                        if (plot_w * plot_l >= scfg.large_plot_comfort_min_area)
-                        else scfg.min_comfort_dimension_units
-                    )
-                    w_comf = model.NewBoolVar(f"cw_{req.id}")
-                    l_comf = model.NewBoolVar(f"cl_{req.id}")
-                    model.Add(w >= comfort_u).OnlyEnforceIf(w_comf)
-                    model.Add(l >= comfort_u).OnlyEnforceIf(l_comf)
-                    objective_terms.append(w_comf.Not() * weights.comfort_dimension_penalty)
-                    objective_terms.append(l_comf.Not() * weights.comfort_dimension_penalty)
+                    snap_u = max(1, scfg.snap_units)
+                    soft_w = min_w
+                    soft_l = min_l
+                    if req.type in scfg.min_comfort_dimension_room_types and plot_w >= 480:
+                        comfort_u = (
+                            scfg.large_plot_comfort_dimension_units
+                            if (plot_w * plot_l >= scfg.large_plot_comfort_min_area)
+                            else scfg.min_comfort_dimension_units
+                        )
+                        soft_w = max(soft_w, comfort_u)
+                        soft_l = max(soft_l, comfort_u)
+                    if req.type == RoomType.TOILET and plot_w >= 576:
+                        soft_w = max(soft_w, 96)
+                    if req.type == RoomType.PORCH and plot_w >= 576:
+                        soft_w = max(soft_w, 192)
+                    if plot_scale > 1.05:
+                        soft_w = max(soft_w, ((int(min_w * plot_scale) // snap_u) * snap_u))
+                        soft_l = max(soft_l, ((int(min_l * plot_scale) // snap_u) * snap_u))
+                    soft_w = min(soft_w, max_w_bound)
+                    soft_l = min(soft_l, max_l_bound)
+                    if soft_w > min_w or soft_l > min_l:
+                        comf_wt = max(weights.comfort_dimension_penalty, 2500) if is_large_plot else weights.comfort_dimension_penalty
+                        sw_comf = model.NewBoolVar(f"cw_{req.id}")
+                        sl_comf = model.NewBoolVar(f"cl_{req.id}")
+                        model.Add(w >= soft_w).OnlyEnforceIf(sw_comf)
+                        model.Add(l >= soft_l).OnlyEnforceIf(sl_comf)
+                        objective_terms.append(sw_comf.Not() * comf_wt)
+                        objective_terms.append(sl_comf.Not() * comf_wt)
 
                 # Soft width-ratio guard when sparse huge-plot prompts relax hard ratio caps
                 if weights.over_cap_penalty > 0 and not hard_ratio_cap and ratio_w is not None and ratio_w < max_w_bound:
@@ -276,6 +306,9 @@ class LayoutSolver:
                     model.AddMultiplicationEquality(area_raw, [w, l])
                     model.AddDivisionEquality(sqft_var, area_raw, sqft_divisor)
                     sqft_vars[req.id] = sqft_var
+                    if is_large_plot and req.type != RoomType.LOBBY:
+                        room_area_cap = max(1, min(max_sqft, max(int(max_plot_sqft * 0.22), (auto_w * auto_l) // sqft_divisor * 2)))
+                        model.Add(sqft_var <= room_area_cap)
                     if fill_weight > 0:
                         target_sf = max(1, (auto_w * auto_l) // sqft_divisor)
                         cap_sqft = max(1, min(max_sqft, int(round(target_sf * scfg.fill_reward_target_multiplier))))
@@ -314,12 +347,17 @@ class LayoutSolver:
             for req in spec.rooms:
                 if req.id in sqft_vars and req.type in {RoomType.BEDROOM, RoomType.LIVING_ROOM, RoomType.DINING_ROOM}:
                     by_type_ids.setdefault(req.type, []).append(req.id)
-            for ids in by_type_ids.values():
+            for rtype, ids in by_type_ids.items():
                 for idx in range(len(ids) - 1):
                     id_a, id_b = ids[idx], ids[idx + 1]
                     diff_sf = model.NewIntVar(0, max_plot_sqft, f"sib_sf_{id_a}_{id_b}")
                     model.AddAbsEquality(diff_sf, sqft_vars[id_a] - sqft_vars[id_b])
                     objective_terms.append(diff_sf * weights.sibling_area_balance_weight)
+                if is_large_plot and rtype == RoomType.BEDROOM and len(ids) >= 2:
+                    for i in range(len(ids)):
+                        for j in range(i + 1, len(ids)):
+                            model.Add(5 * sqft_vars[ids[i]] <= 9 * sqft_vars[ids[j]])
+                            model.Add(5 * sqft_vars[ids[j]] <= 9 * sqft_vars[ids[i]])
 
         # 2. Pairwise Non-Overlap with exact clear_internal wall-gap accounting
         open_arch_pairs = {
