@@ -748,16 +748,50 @@ class GeometryBuilder:
             rb = room_map.get(rel.target)
             if not ra or not rb:
                 continue
+            # Never place a Pooja door into Bedroom/Toilet, never place a door into OTS, and never Toilet-to-Toilet
+            if {ra.type, rb.type} & {RoomType.PUJA} and {ra.type, rb.type} & {RoomType.BEDROOM, RoomType.TOILET}:
+                continue
+            if RoomType.OTS in {ra.type, rb.type}:
+                continue
+            if ra.type == RoomType.TOILET and rb.type == RoomType.TOILET:
+                continue
+
+            ext_t = layout.external_wall_thickness
+            plot_w = layout.plot_width
+            plot_l = layout.plot_length
+
+            def _is_exterior_wall(w: WallSegment) -> bool:
+                if w.kind == WallKind.EXTERNAL or w.exterior_side is not None:
+                    return True
+                if w.orientation == "horizontal":
+                    return w.y2 <= ext_t or w.y1 >= plot_l - ext_t
+                return w.x2 <= ext_t or w.x1 >= plot_w - ext_t
+
+            def _has_usable_room_depth(room: SolvedRoom, w: WallSegment, seg_s: int, seg_e: int, min_depth: int = 48) -> bool:
+                g_s = (w.x1 if w.orientation == "horizontal" else w.y1) + seg_s
+                g_e = (w.x1 if w.orientation == "horizontal" else w.y1) + seg_e
+                tol = max(w.thickness, layout.internal_wall_thickness)
+                for rc in room.all_rects:
+                    if w.orientation == "horizontal":
+                        if rc.x < g_e and rc.x2 > g_s and (abs(rc.y2 - w.y1) <= tol or abs(rc.y - w.y2) <= tol):
+                            if rc.length >= min_depth:
+                                return True
+                    else:
+                        if rc.y < g_e and rc.y2 > g_s and (abs(rc.x2 - w.x1) <= tol or abs(rc.x - w.x2) <= tol):
+                            if rc.width >= min_depth:
+                                return True
+                return False
 
             candidate_walls = [
-                w for w in walls if ra.id in w.room_ids and rb.id in w.room_ids
+                w for w in walls
+                if ra.id in w.room_ids and rb.id in w.room_ids and not _is_exterior_wall(w)
             ]
             if not candidate_walls:
                 if rel.mandatory:
                     unplaced.append((ra.id, rb.id))
                 continue
 
-            best_wall_choice: tuple[int, WallSegment, int, int, _BoundarySeg, _BoundarySeg] | None = None
+            best_wall_choice: tuple[tuple[int, int], WallSegment, int, int, _BoundarySeg, _BoundarySeg] | None = None
             for cand_w in candidate_walls:
                 match = _shared_contact_on_wall(
                     cand_w,
@@ -768,16 +802,28 @@ class GeometryBuilder:
                 if match is None:
                     continue
                 seg_s, seg_e, seg_a, seg_b = match
+                if not (
+                    _has_usable_room_depth(ra, cand_w, seg_s, seg_e)
+                    and _has_usable_room_depth(rb, cand_w, seg_s, seg_e)
+                ):
+                    continue
                 span_len = seg_e - seg_s
-                if best_wall_choice is None or span_len > best_wall_choice[0]:
-                    best_wall_choice = (span_len, cand_w, seg_s, seg_e, seg_a, seg_b)
+                # Prefer interior walls away from OTS/outer corners when multiple contacts exist
+                is_clean_interior = 1 if (
+                    cand_w.x1 > ext_t and cand_w.x2 < plot_w - ext_t
+                    and cand_w.y1 > ext_t and cand_w.y2 < plot_l - ext_t
+                ) else 0
+                score = (is_clean_interior, span_len)
+                if best_wall_choice is None or score > best_wall_choice[0]:
+                    best_wall_choice = (score, cand_w, seg_s, seg_e, seg_a, seg_b)
 
             if best_wall_choice is None:
                 if rel.mandatory:
                     unplaced.append((ra.id, rb.id))
                 continue
 
-            avail, w, seg_start, seg_end, _seg_a, seg_b = best_wall_choice
+            _, w, seg_start, seg_end, _seg_a, seg_b = best_wall_choice
+            avail = seg_end - seg_start
             wall_len = (w.x2 - w.x1) if w.orientation == "horizontal" else (w.y2 - w.y1)
             if avail <= 0:
                 if rel.mandatory:
